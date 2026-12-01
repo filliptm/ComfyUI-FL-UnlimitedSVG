@@ -135,7 +135,8 @@ class MoE(nn.Module):
         return out.view(shape) + self.shared_experts(x)
 
     def _decode(self, h, idx, weights):
-        if h.is_cuda and h.dtype == torch.bfloat16 and kernels.enabled(h.device):
+        if (h.is_cuda and h.dtype == torch.bfloat16 and self.experts_gate.is_cuda and kernels.enabled(h.device)
+                and kernels.capture_safe()):
             return kernels.moe_experts(h, idx, weights, self.experts_gate, self.experts_up, self.experts_down)
         return self._decode_torch(h, idx, weights)
 
@@ -194,34 +195,39 @@ def fuse_projections(state_dict):
     return out
 
 
-def decode_layer_fast(layer, x, h, cos_all, sin_all, pos, cache, kv_len, mask, exact, next_norm):
-    """One decoder layer for a single token with the Triton kernels. x = residual (H,), h = input-normed x (H,).
-    Returns (residual, h normed with next_norm) so the next layer's input norm is fused with the residual add."""
+def make_workspace(device):
+    return kernels.Workspace(device, HIDDEN, HEADS, HEAD_DIM, EXPERTS, TOP_K, MOE_INTER, MOE_INTER * SHARED, DENSE_INTER)
+
+
+def decode_layer_fast(layer, ws, cos_all, sin_all, pos, cache, kv_len, mask, exact, next_norm):
+    """One decoder layer for a single token with the Triton kernels, entirely in preallocated buffers.
+    ws.x = residual (updated in place), ws.h = input-normed residual; on return ws.h holds the residual normed
+    with next_norm, so the next layer's input norm is fused with the residual add."""
     attn = layer.self_attn
-    qkv = kernels.gemv(h, attn.qkv_proj.weight)
-    q = kernels.rope_cache(qkv, cos_all, sin_all, pos, cache[0], cache[1], HEADS, HEAD_DIM)
-    o = attend_fast(q, cache, pos, kv_len, mask, exact)
-    o = kernels.gemv(o, attn.o_proj.weight)
-    x, h = kernels.add_rmsnorm(x, o, layer.post_attention_layernorm.weight, RMS_EPS)
+    kernels.gemv(ws.h, attn.qkv_proj.weight, ws.qkv)
+    kernels.rope_cache(ws.qkv, cos_all, sin_all, pos, cache[0], cache[1], HEADS, HEAD_DIM, ws.q)
+    o = attend_fast(ws.q, cache, pos, kv_len, mask, exact, ws)
+    kernels.gemv(o, attn.o_proj.weight, ws.o)
+    kernels.add_rmsnorm(ws.x, ws.o, layer.post_attention_layernorm.weight, RMS_EPS, ws.x, ws.h)
     mlp = layer.mlp
     if isinstance(mlp, MoE):
         sh = mlp.shared_experts
-        side = _side_stream(h.device) if kernels.PARALLEL_ENABLED else None
+        side = _side_stream(ws.h.device) if kernels.PARALLEL_ENABLED else None
         if side is not None:  # shared experts run on a parallel branch (overlaps the routed experts in the CUDA graph)
-            main = torch.cuda.current_stream(h.device)
+            main = torch.cuda.current_stream(ws.h.device)
             side.wait_stream(main)
             with torch.cuda.stream(side):
-                shared = kernels.gemv(kernels.gemv_glu(h, sh.gate_up_proj.weight), sh.down_proj.weight)
+                kernels.gemv(kernels.gemv_glu(ws.h, sh.gate_up_proj.weight, ws.sact), sh.down_proj.weight, ws.sh)
         else:
-            shared = kernels.gemv(kernels.gemv_glu(h, sh.gate_up_proj.weight), sh.down_proj.weight)
-        idx, wt = kernels.router_topk(h, mlp.gate.weight, TOP_K)
-        y = kernels.moe_expert_outputs(h, idx, mlp.experts_gate, mlp.experts_up, mlp.experts_down)
+            kernels.gemv(kernels.gemv_glu(ws.h, sh.gate_up_proj.weight, ws.sact), sh.down_proj.weight, ws.sh)
+        kernels.router_topk(ws.h, mlp.gate.weight, TOP_K, ws.logits, ws.idx, ws.wt)
+        kernels.moe_expert_outputs(ws.h, ws.idx, mlp.experts_gate, mlp.experts_up, mlp.experts_down, ws.act, ws.y)
         if side is not None:
             main.wait_stream(side)
-        m = kernels.moe_combine(y, wt, shared)
+        m = kernels.moe_combine(ws.y, ws.wt, ws.sh, ws.m)
     else:
-        m = kernels.gemv(kernels.gemv_glu(h, mlp.gate_up_proj.weight), mlp.down_proj.weight)
-    return kernels.add_rmsnorm(x, m, next_norm.weight, RMS_EPS)
+        m = kernels.gemv(kernels.gemv_glu(ws.h, mlp.gate_up_proj.weight, ws.dact), mlp.down_proj.weight, ws.m)
+    kernels.add_rmsnorm(ws.x, m, next_norm.weight, RMS_EPS, ws.x, ws.h)
 
 
 _SIDE = {}
@@ -237,9 +243,9 @@ def _side_stream(device):
     return _SIDE[key]
 
 
-def attend_fast(q, cache, pos, kv_len, mask, exact):
+def attend_fast(q, cache, pos, kv_len, mask, exact, ws=None):
     if kernels.FLASH_ENABLED:
-        return kernels.flash_decode(q, cache[0], cache[1], pos)
+        return kernels.flash_decode(q, cache[0], cache[1], pos, ws.flash if ws is not None else None)
     return attend(q.view(1, HEADS, 1, HEAD_DIM), cache[0], cache[1], kv_len, mask, exact).reshape(HEADS * HEAD_DIM)
 
 

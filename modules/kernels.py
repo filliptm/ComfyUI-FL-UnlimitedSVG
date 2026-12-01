@@ -28,6 +28,34 @@ PARALLEL_ENABLED = os.environ.get("FL_USVG_PARALLEL", "1") not in ("0", "false",
 MULTISTEP_ENABLED = os.environ.get("FL_USVG_MULTISTEP", "1") not in ("0", "false", "False")
 
 
+def capture_safe():
+    """False while capturing a CUDA graph under the cudaMallocAsync allocator: tensors allocated during that capture
+    have no backing memory yet and Triton's launcher rejects them, so only preallocated buffers may be passed."""
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    try:
+        return torch.cuda.get_allocator_backend() != "cudaMallocAsync"
+    except Exception:
+        return False
+
+
+class Workspace:
+    """Preallocated decode buffers for the fused single-token path (allocated outside graph capture)."""
+
+    def __init__(self, device, hidden, heads, head_dim, experts, top_k, moe_inter, shared_inter, dense_inter):
+        bf, f32 = torch.bfloat16, torch.float32
+        e = lambda *shape, dtype=bf: torch.empty(*shape, device=device, dtype=dtype)
+        self.x, self.h = e(hidden), e(hidden)
+        self.qkv, self.q, self.attn, self.o = e(3 * heads * head_dim), e(heads * head_dim), e(heads * head_dim), e(hidden)
+        parts = FLASH_PARTS
+        self.flash = (e(heads * parts, dtype=f32), e(heads * parts, dtype=f32), e(heads * parts, head_dim, dtype=f32), self.attn)
+        self.logits = e(experts)
+        self.idx, self.wt = e(1, top_k, dtype=torch.int64), e(1, top_k, dtype=f32)
+        self.act, self.y = e(top_k, moe_inter), e(top_k, hidden)
+        self.sact, self.sh, self.m = e(shared_inter), e(hidden), e(hidden)
+        self.dact = e(dense_inter)
+
+
 def enabled(device=None):
     """True when the Triton decode kernels can be used on this device."""
     key = str(device)
@@ -224,19 +252,23 @@ if _HAVE_TRITON:
         tl.store(out_ptr + cols, (routed + sh).to(tl.bfloat16), mask=m)
 
 
-def add_rmsnorm(x, delta, weight, eps):
-    """x (N,) residual, delta (N,) or None, weight (N,). Returns (new residual, normed) for one token, bf16."""
+def add_rmsnorm(x, delta, weight, eps, xo=None, ho=None):
+    """x (N,) residual, delta (N,) or None, weight (N,). Returns (new residual, normed) for one token, bf16.
+    xo may alias x (in-place residual update)."""
     N = x.shape[-1]
-    xo = torch.empty_like(x) if delta is not None else x
-    ho = torch.empty_like(x)
+    if xo is None:
+        xo = torch.empty_like(x) if delta is not None else x
+    if ho is None:
+        ho = torch.empty_like(x)
     _add_rmsnorm_kernel[(1,)](x, delta if delta is not None else x, weight, xo, ho, eps, N=N, BLOCK=triton.next_power_of_2(N),
                               HAS_D=delta is not None, num_warps=4)
     return xo, ho
 
 
-def rope_cache(qkv, cos_all, sin_all, pos, k_cache, v_cache, heads, dim):
+def rope_cache(qkv, cos_all, sin_all, pos, k_cache, v_cache, heads, dim, q=None):
     """qkv (3*heads*dim,) -> rope'd q (heads*dim,); writes rope'd k and v at pos into (1, heads, max_len, dim) caches."""
-    q = torch.empty(heads * dim, device=qkv.device, dtype=qkv.dtype)
+    if q is None:
+        q = torch.empty(heads * dim, device=qkv.device, dtype=qkv.dtype)
     _rope_cache_kernel[(heads,)](qkv, cos_all, sin_all, pos, k_cache, v_cache, q, k_cache.shape[2], HEADS=heads, D=dim, num_warps=1)
     return q
 
@@ -249,31 +281,36 @@ def silu_mul(gu):
     return out
 
 
-def router_topk(h, gate_weight, k):
-    """Router: bf16 logits (cuBLAS gemv, as upstream), fp32 softmax and top-k in one small kernel."""
+def router_topk(h, gate_weight, k, logits=None, idx=None, wt=None):
+    """Router: bf16 logits (GEMV, fp32 accumulation as upstream), fp32 softmax and top-k in one small kernel."""
     E = gate_weight.shape[0]
-    logits = gemv(h, gate_weight)
-    idx = torch.empty(1, k, device=h.device, dtype=torch.int64)
-    wt = torch.empty(1, k, device=h.device, dtype=torch.float32)
+    logits = gemv(h, gate_weight, logits)
+    if idx is None:
+        idx = torch.empty(1, k, device=h.device, dtype=torch.int64)
+    if wt is None:
+        wt = torch.empty(1, k, device=h.device, dtype=torch.float32)
     _topk_softmax_kernel[(1,)](logits, idx, wt, E=E, K=k, num_warps=1)
     return idx, wt
 
 
-def moe_expert_outputs(h, idx, w_gate, w_up, w_down):
+def moe_expert_outputs(h, idx, w_gate, w_up, w_down, act=None, out=None):
     """Per-expert outputs (k, H) bf16 for one token (no weighting)."""
     k = idx.shape[1]
     I, H = w_gate.shape[1], w_gate.shape[2]
     flat = idx.reshape(-1)
-    act = torch.empty(k, I, device=h.device, dtype=torch.bfloat16)
+    if act is None:
+        act = torch.empty(k, I, device=h.device, dtype=torch.bfloat16)
     _moe_gate_up_kernel[lambda meta: (k, triton.cdiv(I, meta["BLOCK_I"]))](h, flat, w_gate, w_up, act, H=H, I=I, TOPK=k)
-    out = torch.empty(k, H, device=h.device, dtype=torch.bfloat16)
+    if out is None:
+        out = torch.empty(k, H, device=h.device, dtype=torch.bfloat16)
     _moe_down_kernel[lambda meta: (k, triton.cdiv(H, meta["BLOCK_O"]))](act, flat, w_down, out, H=H, I=I)
     return out
 
 
-def moe_combine(y, wt, shared):
+def moe_combine(y, wt, shared, out=None):
     H = y.shape[-1]
-    out = torch.empty(H, device=y.device, dtype=y.dtype)
+    if out is None:
+        out = torch.empty(H, device=y.device, dtype=y.dtype)
     BLOCK = 512
     _moe_combine_kernel[(triton.cdiv(H, BLOCK),)](y, wt, shared, out, H=H, K=y.shape[0], BLOCK=BLOCK, num_warps=4)
     return out
@@ -338,16 +375,22 @@ if _HAVE_TRITON:
         tl.store(out_ptr + hd * D + d, (num / den).to(tl.bfloat16))
 
 
-def flash_decode(q, k_cache, v_cache, pos):
-    """q (heads*dim,) bf16; caches (1, heads, max_len, dim); attends over positions 0..pos. Returns (heads*dim,) bf16."""
+def flash_decode(q, k_cache, v_cache, pos, ws=None):
+    """q (heads*dim,) bf16; caches (1, heads, max_len, dim); attends over positions 0..pos. Returns (heads*dim,) bf16.
+    ws: optional preallocated (m, l, acc, out) buffers."""
     heads, maxlen, dim = k_cache.shape[1], k_cache.shape[2], k_cache.shape[3]
     parts = FLASH_PARTS
-    m = torch.empty(heads * parts, device=q.device, dtype=torch.float32)
-    l = torch.empty_like(m)
-    acc = torch.empty(heads * parts, dim, device=q.device, dtype=torch.float32)
+    if ws is not None:
+        m, l, acc, out = ws
+    else:
+        m = torch.empty(heads * parts, device=q.device, dtype=torch.float32)
+        l = torch.empty_like(m)
+        acc = torch.empty(heads * parts, dim, device=q.device, dtype=torch.float32)
+        out = None
     _flash_split_kernel[(heads, parts)](q, k_cache, v_cache, pos, m, l, acc, maxlen, float(dim) ** 0.5,
                                         D=dim, PARTS=parts, BLOCK_N=FLASH_BLOCK_N, num_warps=4)
-    out = torch.empty(heads * dim, device=q.device, dtype=q.dtype)
+    if out is None:
+        out = torch.empty(heads * dim, device=q.device, dtype=q.dtype)
     _flash_reduce_kernel[(heads,)](m, l, acc, out, D=dim, PARTS=parts, num_warps=4)
     return out
 
@@ -388,18 +431,20 @@ if _HAVE_TRITON:
             tl.store(y_ptr + rows, acc.to(tl.bfloat16), mask=rmask)
 
 
-def gemv(x, w):
+def gemv(x, w, y=None):
     """y = w @ x for one token: x (C,) bf16, w (R, C) bf16 -> (R,) bf16 (fp32 accumulation)."""
     R, C = w.shape
-    y = torch.empty(R, device=x.device, dtype=torch.bfloat16)
+    if y is None:
+        y = torch.empty(R, device=x.device, dtype=torch.bfloat16)
     _gemv_kernel[lambda meta: (triton.cdiv(R, meta["BLOCK_R"]),)](x, w, y, R=R, C=C, GLU=False)
     return y
 
 
-def gemv_glu(x, w_gate_up):
+def gemv_glu(x, w_gate_up, y=None):
     """bf16(silu(bf16(Wg x)) * bf16(Wu x)) for one token, w_gate_up = [Wg; Wu] (2I, C) -> (I,)."""
     R2, C = w_gate_up.shape
     R = R2 // 2
-    y = torch.empty(R, device=x.device, dtype=torch.bfloat16)
+    if y is None:
+        y = torch.empty(R, device=x.device, dtype=torch.bfloat16)
     _gemv_kernel[lambda meta: (triton.cdiv(R, meta["BLOCK_R"]),)](x, w_gate_up, y, R=R, C=C, GLU=True)
     return y

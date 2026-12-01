@@ -166,29 +166,47 @@ class _Static:
         self.step = torch.zeros(1, dtype=torch.long, device=device)
         self.temp = torch.ones(1, dtype=torch.float32, device=device)
         self.noise = torch.zeros(MULTI, D.VOCAB, dtype=torch.float32, device=device)
+        self.ws = D.make_workspace(device) if device.type == "cuda" else None
+
+
+def _weights_on(model, device):
+    """True when every decoder weight is a plain tensor on device. Memory managers that stream or lazily cast
+    weights (e.g. ComfyUI dynamic VRAM) can leave some on the CPU; the fused kernels need raw device pointers."""
+    net = model.patcher.model
+    key = (str(device), id(net))
+    if getattr(model, "_weights_checked", None) != key:
+        bad = [n for n, p in net.named_parameters()
+               if not n.startswith(("model.sam_model", "model.vision_model", "model.projector")) and p.device != device]
+        model._weights_ok = not bad
+        model._weights_checked = key
+        if bad:
+            logging.warning("UnlimitedSVG: %d weights are not on %s (e.g. %s); using the PyTorch decode path.", len(bad), device, ", ".join(bad[:4]))
+    return model._weights_ok
 
 
 def _fast_ok(model, st):
     return (kernels.FUSED_ENABLED and model.dtype == torch.bfloat16 and st.token.device.type == "cuda"
-            and kernels.enabled(st.token.device))
+            and kernels.enabled(st.token.device) and _weights_on(model, st.token.device)
+            and (kernels.FLASH_ENABLED or torch.cuda.get_allocator_backend() != "cudaMallocAsync"))
 
 
 def _decode_body_fast(model, st, kv_len):
     net = model.patcher.model
     layers = net.model.layers
-    x = net.model.embed_tokens(st.token).view(-1)
+    ws = st.ws
+    torch.index_select(net.model.embed_tokens.weight, 0, st.token.view(-1), out=ws.x.view(1, -1))
     if kernels.FLASH_ENABLED:
         mask = None  # the flash-decoding kernel reads the position itself
     elif model.exact:
         valid = st.positions[:kv_len] <= st.pos
-        mask = torch.zeros(1, kv_len, dtype=x.dtype, device=x.device).masked_fill_(~valid[None], torch.finfo(x.dtype).min)
+        mask = torch.zeros(1, kv_len, dtype=ws.x.dtype, device=ws.x.device).masked_fill_(~valid[None], torch.finfo(ws.x.dtype).min)
     else:
         mask = (st.positions[:kv_len] <= st.pos)[None]
-    x, h = kernels.add_rmsnorm(x, None, layers[0].input_layernorm.weight, D.RMS_EPS)
+    kernels.add_rmsnorm(ws.x, None, layers[0].input_layernorm.weight, D.RMS_EPS, ws.x, ws.h)
     for i, (layer, cache) in enumerate(zip(layers, st.caches)):
         nxt = layers[i + 1].input_layernorm if i + 1 < len(layers) else net.model.norm
-        x, h = D.decode_layer_fast(layer, x, h, st.cos_all, st.sin_all, st.pos, cache, kv_len, mask, model.exact, nxt)
-    st.logits.copy_(F.linear(h, net.lm_head.weight).float()[None])
+        D.decode_layer_fast(layer, ws, st.cos_all, st.sin_all, st.pos, cache, kv_len, mask, model.exact, nxt)
+    st.logits.copy_(F.linear(ws.h, net.lm_head.weight).float()[None])
 
 
 def _decode_body(model, st, kv_len):
@@ -285,7 +303,16 @@ class _Sampler:
         return token
 
 
-def generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1.0, top_k=0, repetition_penalty=1.0,
+def generate_svg_text(model, pil, max_new_tokens=30000, **kw):
+    """Runs one image through Unlimited-SVG. Returns (raw decoded text with EOS stripped, token ids)."""
+    device = model.patcher.load_device
+    # ComfyUI executes nodes in a worker thread: make the CUDA device current there (Triton launches need it).
+    ctx = torch.cuda.device(device) if getattr(device, "type", None) == "cuda" else nullcontext()
+    with ctx:
+        return _generate_svg_text(model, pil, max_new_tokens=max_new_tokens, **kw)
+
+
+def _generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1.0, top_k=0, repetition_penalty=1.0,
                       seed=0, progress=None, timings=None, stream=None, stream_interval=0.3):
     """Runs one image through Unlimited-SVG. Returns the raw decoded text (EOS stripped).
     stream(text, tokens, seconds) is called with the text so far at most every stream_interval seconds."""
