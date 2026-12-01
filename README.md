@@ -8,6 +8,10 @@ This pack is a native port. The encoder and language model are reimplemented on 
 [![Weights](https://img.shields.io/badge/Unlimited--SVG-HuggingFace-yellow?style=for-the-badge&logo=huggingface&logoColor=white)](https://huggingface.co/baidu/Unlimited-SVG)
 [![Patreon](https://img.shields.io/badge/Patreon-Support%20Me-F96854?style=for-the-badge&logo=patreon&logoColor=white)](https://www.patreon.com/Machinedelusions)
 
+![Live vectorization in ComfyUI](assets/unlimited_svg_live.gif)
+
+*Live vectorization in ComfyUI (real time, not sped up): the SVG drawing builds on the left while the code streams on the right, 8,242 tokens at ~760 tok/s on an RTX PRO 6000 (v1.1.0).*
+
 ![Unlimited-SVG: input, SVG, vector zoom](assets/unlimited_svg.gif)
 
 ![FL UnlimitedSVG node graph](assets/workflow.png)
