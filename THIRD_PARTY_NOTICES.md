@@ -4,6 +4,9 @@
 [baidu/Unlimited-SVG](https://github.com/baidu/Unlimited-SVG) and its Hugging Face repository
 (MIT, Copyright (c) 2026 Baidu): the DeepSeek-OCR DeepEncoder (SAM ViT-B + CLIP-L, `deepencoder.py`)
 and the DeepSeek-V2 MoE language model (`modeling_deepseekv2.py`, `modeling_unlimitedsvg.py`).
+That code is itself derived from [DeepSeek-OCR](https://github.com/deepseek-ai/DeepSeek-OCR)
+(MIT, Copyright (c) 2025 DeepSeek) and [DeepSeek-V2](https://github.com/deepseek-ai/DeepSeek-V2) (MIT code licence, Copyright (c) 2023 DeepSeek).
+The CLIP-L vision tower follows [OpenAI CLIP](https://github.com/openai/CLIP) (MIT, Copyright (c) 2021 OpenAI).
 The SAM image encoder parts derive from [Segment Anything](https://github.com/facebookresearch/segment-anything)
 and [detectron2](https://github.com/facebookresearch/detectron2) (Apache-2.0, Copyright (c) Meta Platforms, Inc.).
 The preprocessing and SVG extraction follow upstream `infer_hf.py`.
