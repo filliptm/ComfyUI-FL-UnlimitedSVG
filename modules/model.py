@@ -232,8 +232,9 @@ class _Sampler:
 
 
 def generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1.0, top_k=0, repetition_penalty=1.0,
-                      seed=0, progress=None, timings=None):
-    """Runs one image through Unlimited-SVG. Returns the raw decoded text (EOS stripped)."""
+                      seed=0, progress=None, timings=None, stream=None, stream_interval=0.3):
+    """Runs one image through Unlimited-SVG. Returns the raw decoded text (EOS stripped).
+    stream(text, tokens, seconds) is called with the text so far at most every stream_interval seconds."""
     comfy.model_management.load_models_gpu([model.patcher], force_full_load=True)
     net = model.patcher.model
     device = model.patcher.load_device
@@ -285,6 +286,7 @@ def generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1
         produced = max_new_tokens
         done = False
         step = 1
+        streamed, last_stream = [], 0.0
         while step < max_new_tokens and not done:
             chunk_end = min(max_new_tokens, step + CHECK_EVERY)
             for s in range(step, chunk_end):
@@ -301,6 +303,11 @@ def generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1
             step = chunk_end
             if progress is not None:
                 progress(step, max_new_tokens)
+            now = time.perf_counter()
+            if stream is not None and not done and now - last_stream >= stream_interval:
+                streamed.extend(out[len(streamed):step].tolist())
+                stream(model.tokenizer.decode(streamed, skip_special_tokens=False), len(streamed), now - t2)
+                last_stream = now
             comfy.model_management.throw_exception_if_processing_interrupted()
         if not done:
             hits = (out == EOS).nonzero()

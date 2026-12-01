@@ -15,6 +15,7 @@ This pack is a native port. The encoder and language model are reimplemented on 
 ## Features
 
 - **Image to editable SVG**: any `IMAGE` in; batches are vectorized image by image
+- **Live preview on the node**: watch the drawing build up (left) while the SVG code streams in (right), with token count and speed
 - **Native ComfyUI `SVG` output**: works with core nodes such as **Save SVG**, plus a rasterized `IMAGE` preview and the raw SVG text
 - **Fast decoding**: static KV cache and CUDA graphs, about 290 to 350 tokens/s on an RTX PRO 6000 versus about 55 for the reference
 - **Automatic model download**: the loader fetches the pinned checkpoint from Hugging Face on first run
@@ -28,7 +29,7 @@ This pack is a native port. The encoder and language model are reimplemented on 
 | Node | Description |
 |------|-------------|
 | **FL UnlimitedSVG Model Loader** | Downloads (if needed) and loads Unlimited-SVG |
-| **FL UnlimitedSVG Vectorize** | Image to SVG; outputs `SVG`, a rasterized preview `IMAGE` and the SVG text |
+| **FL UnlimitedSVG Vectorize** | Image to SVG with a live preview panel; outputs `SVG`, a rasterized preview `IMAGE` and the SVG text |
 | **FL UnlimitedSVG Rasterize** | Renders `SVG` to an `IMAGE` at any size |
 | **FL UnlimitedSVG Save SVG** | Writes plain `.svg` files to the output folder and previews them on the node |
 
@@ -67,7 +68,8 @@ Disable `download_if_missing` to require files you placed there yourself. The fo
 - `max_new_tokens` (default 30000, as upstream): an upper bound. A logo takes about 2K tokens and a detailed illustration about 15K to 25K. If the limit is hit, the open tags are closed and the partial drawing is returned.
 - `crop_to_image` (default on): the model always draws on a 1024 x 1024 canvas covering the image padded to a 2048 px square. On re-frames the `viewBox` to the original image area; off keeps the raw canvas exactly as written.
 - `top_p`, `top_k`, `repetition_penalty`: sampling controls, off by default as upstream. A small `repetition_penalty` such as 1.02 can break the rare greedy loop on busy images, at the cost of slightly bent coordinates.
-- `preview_size`: long edge of the rasterized preview.
+- `preview_size`: long edge of the rasterized preview `IMAGE` output.
+- Live preview: the node panel updates about three times a second while tokens are written. The partial SVG is closed off so it renders; streaming costs no measurable speed. It shows in the browser tab that queued the run.
 - `precision` (loader): `bf16` (6.7 GB) is the upstream precision; `fp32` (13.4 GB) rounds less, so greedy runs depend less on near-tied tokens, and is about 25% slower.
 - `cuda_graphs` (loader): on by default; off only for debugging.
 

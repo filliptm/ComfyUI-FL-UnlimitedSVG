@@ -24,6 +24,18 @@ from .modules import (
 
 
 UnlimitedSVGModelIO = io.Custom("UNLIMITED_SVG_MODEL")
+LIVE_EVENT = "fl_unlimited_svg.live"
+
+
+def _send_live(node_id, **payload):
+    try:
+        from server import PromptServer
+
+        server = PromptServer.instance
+        if server is not None and node_id is not None:
+            server.send_sync(LIVE_EVENT, {"node": str(node_id), **payload}, server.client_id)
+    except Exception:
+        logging.debug("UnlimitedSVG live preview event could not be sent.", exc_info=True)
 CATEGORY = "FL/UnlimitedSVG"
 
 
@@ -126,12 +138,15 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
                 io.Image.Output("preview"),
                 io.String.Output("svg_text", is_output_list=False),
             ],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
     def execute(cls, model, images, seed, temperature, max_new_tokens, crop_to_image, top_p=1.0, top_k=0,
                 repetition_penalty=1.0, preview_size=1024, mask=None):
         texts, previews = [], []
+        node_id = cls.hidden.unique_id if cls.hidden is not None else None
+        batch = images.shape[0]
         pbar = comfy.utils.ProgressBar(images.shape[0] * max_new_tokens)
         for i in range(images.shape[0]):
             m = None
@@ -140,10 +155,18 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
             pil = to_pil(images[i], m)
             done = i * max_new_tokens
             timings = {}
+            _send_live(node_id, stage="start", index=i, batch=batch, aspect=pil.size[0] / pil.size[1])
+
+            def stream(text, tokens, seconds, i=i, pil=pil):
+                partial, _ = extract_svg(text)
+                if partial and crop_to_image:
+                    partial = crop_to_frame(partial, padding_box(*pil.size))
+                _send_live(node_id, stage="stream", index=i, batch=batch, text=text, svg=partial, tokens=tokens,
+                           tps=tokens / max(seconds, 1e-6))
             raw, _ = generate_svg_text(
                 model, pil, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k,
                 repetition_penalty=repetition_penalty, seed=seed + i, timings=timings,
-                progress=lambda step, total: pbar.update_absolute(done + step),
+                progress=lambda step, total: pbar.update_absolute(done + step), stream=stream,
             )
             svg, complete = extract_svg(raw)
             if not complete:
@@ -158,6 +181,12 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
                 timings["tokens"] / max(timings["decode"], 1e-6),
             )
             texts.append(svg)
+            last = dict(index=i, batch=batch, svg=svg, text=svg or raw, tokens=timings["tokens"],
+                        tps=timings["tokens"] / max(timings["decode"], 1e-6),
+                        seconds=timings["encode"] + timings["prefill"] + timings["decode"], complete=complete)
+            _send_live(node_id, stage="done", index=i, batch=batch, text=raw, svg=svg, tokens=timings["tokens"],
+                       tps=timings["tokens"] / max(timings["decode"], 1e-6), seconds=timings["encode"] + timings["prefill"] + timings["decode"],
+                       complete=complete)
             w, h = svg_size(svg) if svg else pil.size
             scale = preview_size / max(w, h)
             previews.append(rasterize(svg, max(1, round(w * scale)), max(1, round(h * scale))) if svg else torch.ones(round(h * scale), round(w * scale), 3))
@@ -165,7 +194,7 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
         if any(p.shape != previews[0].shape for p in previews):
             target = previews[0].shape[:2]
             previews = [comfy.utils.common_upscale(p.movedim(-1, 0)[None], target[1], target[0], "lanczos", "disabled")[0].movedim(0, -1) for p in previews]
-        return io.NodeOutput(_to_svg(texts), torch.stack(previews), "\n\n".join(texts))
+        return io.NodeOutput(_to_svg(texts), torch.stack(previews), "\n\n".join(texts), ui={"fl_unlimited_svg": [last]})
 
 
 class FLUnlimitedSVGRasterize(io.ComfyNode):
