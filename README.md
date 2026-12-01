@@ -17,7 +17,7 @@ This pack is a native port. The encoder and language model are reimplemented on 
 - **Image to editable SVG**: any `IMAGE` in; batches are vectorized image by image
 - **Live preview on the node**: watch the drawing build up (left) while the SVG code streams in (right), with token count and speed
 - **Native ComfyUI `SVG` output**: works with core nodes such as **Save SVG**, plus a rasterized `IMAGE` preview and the raw SVG text
-- **Fast decoding**: static KV cache and CUDA graphs, about 290 to 350 tokens/s on an RTX PRO 6000 versus about 55 for the reference
+- **Fast decoding**: fused Triton kernels, static KV cache and CUDA graphs, about 700 to 890 tokens/s on an RTX PRO 6000 versus about 55 for the reference
 - **Automatic model download**: the loader fetches the pinned checkpoint from Hugging Face on first run
 - **Crop to image**: the model draws on a padded square canvas; the SVG is re-framed to your image's own aspect ratio (optional)
 - **Transparency aware**: connect the Load Image `MASK` and transparent pixels are composited onto white, like upstream
@@ -75,16 +75,18 @@ Disable `download_if_missing` to require files you placed there yourself. The fo
 
 ## Performance
 
-Measured on an RTX PRO 6000 Blackwell Max-Q (bf16, model loaded):
+Measured on an RTX PRO 6000 Blackwell Max-Q (bf16, model loaded, warm), decoding a fixed number of tokens:
 
-| Input | Tokens | Encode + prefill | Decode | Reference (Transformers) |
-|---|---|---|---|---|
-| Baidu/ERNIE logo, greedy | 1,949 | 0.25 s | 5.6 s (347 tok/s) | 33 s (55 tok/s) |
-| Painted house 2032x2544, temperature 0.6 | 18,837 | 1.5 s | 66 s (286 tok/s) | about 6 min |
+| Decode speed | Logo (2K tokens) | Painted house (16K tokens) |
+|---|---|---|
+| Reference Transformers pipeline | about 55 tok/s | slower |
+| PyTorch path (no Triton) | 361 tok/s | 322 tok/s |
+| Triton fast path (default when Triton is installed) | 887 tok/s | 699 tok/s |
 
-- The first run at a new length captures CUDA graphs (a few seconds once per 1,024-token bucket); later runs reuse them.
-- Peak VRAM is about 10 GB in bf16 (6.7 GB of weights plus a 2 GB KV cache at the 30K-token limit), about 20 GB in fp32.
-- Speed drops slowly with length, because attention grows with the KV cache.
+- The fast path uses fused Triton kernels for single-token decode: MoE experts read in place, fused RMSNorm/RoPE/KV-cache write/SiLU, autotuned GEMV, flash-decoding attention over the live length, several decode steps plus sampling per CUDA-graph replay, and a parallel graph branch for the shared experts. It keeps the original rounding points; only summation order changes.
+- Triton is optional. Without it (or with `FL_USVG_DISABLE_TRITON=1`) the pack uses the PyTorch path. On Windows install `triton-windows` to get the fast path. bf16 needs an RTX 30 series or newer GPU.
+- Encode + prefill take about 0.25 s per image. The first run captures CUDA graphs and autotunes the kernels (a few seconds once per session).
+- Peak VRAM is about 10-11 GB in bf16 (6.7 GB of weights plus up to 2 GB of KV cache), about 20 GB in fp32.
 
 ## Accuracy
 

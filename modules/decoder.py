@@ -16,6 +16,8 @@ import torch.nn.functional as F
 
 import comfy.ops
 
+from . import kernels
+
 ops = comfy.ops.disable_weight_init
 
 HIDDEN = 1280
@@ -61,9 +63,8 @@ def _rotate_half(x):
 class Attention(nn.Module):
     def __init__(self):
         super().__init__()
-        self.q_proj = ops.Linear(HIDDEN, HEADS * HEAD_DIM, bias=False)
-        self.k_proj = ops.Linear(HIDDEN, HEADS * HEAD_DIM, bias=False)
-        self.v_proj = ops.Linear(HIDDEN, HEADS * HEAD_DIM, bias=False)
+        # q, k and v projections fused into one matrix (rows q | k | v); see fuse_projections.
+        self.qkv_proj = ops.Linear(HIDDEN, 3 * HEADS * HEAD_DIM, bias=False)
         self.o_proj = ops.Linear(HEADS * HEAD_DIM, HIDDEN, bias=False)
 
     def forward(self, x, cos, sin, cache, write_at, kv_len, mask, exact):
@@ -71,36 +72,38 @@ class Attention(nn.Module):
         positions write_at (LongTensor, n) and attends over cache[:kv_len] with an additive mask
         (n, kv_len) or causal prefill when mask is None."""
         b, n, _ = x.shape
-        q = self.q_proj(x).view(b, n, HEADS, HEAD_DIM).transpose(1, 2)
-        k = self.k_proj(x).view(b, n, HEADS, HEAD_DIM).transpose(1, 2)
-        v = self.v_proj(x).view(b, n, HEADS, HEAD_DIM).transpose(1, 2)
+        q, k, v = self.qkv_proj(x).view(b, n, 3, HEADS, HEAD_DIM).permute(2, 0, 3, 1, 4).unbind(0)
         cos, sin = cos[None, None], sin[None, None]
         q = q * cos + _rotate_half(q) * sin
         k = k * cos + _rotate_half(k) * sin
         k_cache, v_cache = cache
         k_cache.index_copy_(2, write_at, k)
         v_cache.index_copy_(2, write_at, v)
-        keys, values = k_cache[:, :, :kv_len], v_cache[:, :, :kv_len]
-        if exact:
-            scores = torch.matmul(q, keys.transpose(2, 3)) / math.sqrt(HEAD_DIM)
-            if mask is not None:
-                scores = scores + mask
-            probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
-            out = torch.matmul(probs, values)
-        else:
-            out = F.scaled_dot_product_attention(q, keys, values, attn_mask=mask)
+        out = attend(q, k_cache, v_cache, kv_len, mask, exact)
         return self.o_proj(out.transpose(1, 2).reshape(b, n, HIDDEN))
+
+
+def attend(q, k_cache, v_cache, kv_len, mask, exact):
+    keys, values = k_cache[:, :, :kv_len], v_cache[:, :, :kv_len]
+    if exact:
+        scores = torch.matmul(q, keys.transpose(2, 3)) / math.sqrt(HEAD_DIM)
+        if mask is not None:
+            scores = scores + mask
+        probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+        return torch.matmul(probs, values)
+    return F.scaled_dot_product_attention(q, keys, values, attn_mask=mask)
 
 
 class MLP(nn.Module):
     def __init__(self, inter):
         super().__init__()
-        self.gate_proj = ops.Linear(HIDDEN, inter, bias=False)
-        self.up_proj = ops.Linear(HIDDEN, inter, bias=False)
+        # gate and up projections fused into one matrix (rows gate | up); see fuse_projections.
+        self.gate_up_proj = ops.Linear(HIDDEN, 2 * inter, bias=False)
         self.down_proj = ops.Linear(inter, HIDDEN, bias=False)
 
     def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        return self.down_proj(F.silu(gate) * up)
 
 
 class Gate(nn.Module):
@@ -132,6 +135,11 @@ class MoE(nn.Module):
         return out.view(shape) + self.shared_experts(x)
 
     def _decode(self, h, idx, weights):
+        if h.is_cuda and h.dtype == torch.bfloat16 and kernels.enabled(h.device):
+            return kernels.moe_experts(h, idx, weights, self.experts_gate, self.experts_up, self.experts_down)
+        return self._decode_torch(h, idx, weights)
+
+    def _decode_torch(self, h, idx, weights):
         n = h.shape[0]
         flat = idx.reshape(-1)
         wg = self.experts_gate.index_select(0, flat)
@@ -172,6 +180,67 @@ class DecoderLayer(nn.Module):
     def forward(self, x, cos, sin, cache, write_at, kv_len, mask, exact):
         x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache, write_at, kv_len, mask, exact)
         return x + self.mlp(self.post_attention_layernorm(x))
+
+
+def fuse_projections(state_dict):
+    """Concatenates q/k/v and gate/up projection weights (upstream keys) into qkv_proj / gate_up_proj."""
+    out = dict(state_dict)
+    for key in [k for k in state_dict if k.endswith("self_attn.q_proj.weight")]:
+        prefix = key[: -len("q_proj.weight")]
+        out[prefix + "qkv_proj.weight"] = torch.cat([out.pop(prefix + p + "_proj.weight") for p in "qkv"], dim=0)
+    for key in [k for k in state_dict if k.endswith("gate_proj.weight") and ".experts." not in k]:
+        prefix = key[: -len("gate_proj.weight")]
+        out[prefix + "gate_up_proj.weight"] = torch.cat([out.pop(prefix + "gate_proj.weight"), out.pop(prefix + "up_proj.weight")], dim=0)
+    return out
+
+
+def decode_layer_fast(layer, x, h, cos_all, sin_all, pos, cache, kv_len, mask, exact, next_norm):
+    """One decoder layer for a single token with the Triton kernels. x = residual (H,), h = input-normed x (H,).
+    Returns (residual, h normed with next_norm) so the next layer's input norm is fused with the residual add."""
+    attn = layer.self_attn
+    qkv = kernels.gemv(h, attn.qkv_proj.weight)
+    q = kernels.rope_cache(qkv, cos_all, sin_all, pos, cache[0], cache[1], HEADS, HEAD_DIM)
+    o = attend_fast(q, cache, pos, kv_len, mask, exact)
+    o = kernels.gemv(o, attn.o_proj.weight)
+    x, h = kernels.add_rmsnorm(x, o, layer.post_attention_layernorm.weight, RMS_EPS)
+    mlp = layer.mlp
+    if isinstance(mlp, MoE):
+        sh = mlp.shared_experts
+        side = _side_stream(h.device) if kernels.PARALLEL_ENABLED else None
+        if side is not None:  # shared experts run on a parallel branch (overlaps the routed experts in the CUDA graph)
+            main = torch.cuda.current_stream(h.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                shared = kernels.gemv(kernels.gemv_glu(h, sh.gate_up_proj.weight), sh.down_proj.weight)
+        else:
+            shared = kernels.gemv(kernels.gemv_glu(h, sh.gate_up_proj.weight), sh.down_proj.weight)
+        idx, wt = kernels.router_topk(h, mlp.gate.weight, TOP_K)
+        y = kernels.moe_expert_outputs(h, idx, mlp.experts_gate, mlp.experts_up, mlp.experts_down)
+        if side is not None:
+            main.wait_stream(side)
+        m = kernels.moe_combine(y, wt, shared)
+    else:
+        m = kernels.gemv(kernels.gemv_glu(h, mlp.gate_up_proj.weight), mlp.down_proj.weight)
+    return kernels.add_rmsnorm(x, m, next_norm.weight, RMS_EPS)
+
+
+_SIDE = {}
+
+
+def _side_stream(device):
+    """A second stream for intra-step parallel branches; only used while capturing a CUDA graph."""
+    if not torch.cuda.is_current_stream_capturing():
+        return None
+    key = str(device)
+    if key not in _SIDE:
+        _SIDE[key] = torch.cuda.Stream(device=device)
+    return _SIDE[key]
+
+
+def attend_fast(q, cache, pos, kv_len, mask, exact):
+    if kernels.FLASH_ENABLED:
+        return kernels.flash_decode(q, cache[0], cache[1], pos)
+    return attend(q.view(1, HEADS, 1, HEAD_DIM), cache[0], cache[1], kv_len, mask, exact).reshape(HEADS * HEAD_DIM)
 
 
 def stack_expert_weights(state_dict):

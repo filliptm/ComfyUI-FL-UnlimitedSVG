@@ -16,6 +16,7 @@ import comfy.ops
 import comfy.utils
 
 from . import decoder as D
+from . import kernels
 from .encoder import ClipEncoder, Projector, SamEncoder, encode_image
 
 ops = comfy.ops.disable_weight_init
@@ -29,6 +30,7 @@ PROMPT = "<image> SVG:"
 PAD_GRAY = 127  # int(0.5 * 255), the processor mean
 BUCKET = 1024  # KV-length granularity of the captured decode graphs
 CHECK_EVERY = 32  # decode steps between EOS / interrupt / progress checks
+MULTI = 8  # decode steps captured per graph replay on the fused path
 
 
 class UnlimitedSVGInner(nn.Module):
@@ -67,11 +69,15 @@ class UnlimitedSVGModel:
 PRECISIONS = {"bf16": torch.bfloat16, "fp32": torch.float32}
 
 
+def triton_enabled(device=None):
+    return kernels.enabled(device)
+
+
 def load_unlimited_svg(weights_path, tokenizer_path, precision="bf16", use_cuda_graph=True, attention="eager"):
     """attention: "eager" is the upstream math (and the fastest decode with CUDA graphs); "sdpa" uses PyTorch SDPA."""
     dtype = PRECISIONS[precision]
     offload = comfy.model_management.unet_offload_device()
-    state_dict = D.stack_expert_weights(load_file(str(weights_path)))
+    state_dict = D.fuse_projections(D.stack_expert_weights(load_file(str(weights_path))))
     state_dict = {k: v.to(dtype) for k, v in state_dict.items()}
     with torch.device("meta"):
         net = UnlimitedSVGNet()
@@ -155,9 +161,39 @@ class _Static:
         self.logits = torch.zeros(1, D.VOCAB, dtype=torch.float32, device=device)
         self.positions = torch.arange(max_len, device=device)
         self.cos_all, self.sin_all = D.rope_tables(self.positions, device, dtype)
+        # multi-step replay state: token buffer, step counter, temperature and Gumbel noise
+        self.out = torch.zeros(max_len, dtype=torch.long, device=device)
+        self.step = torch.zeros(1, dtype=torch.long, device=device)
+        self.temp = torch.ones(1, dtype=torch.float32, device=device)
+        self.noise = torch.zeros(MULTI, D.VOCAB, dtype=torch.float32, device=device)
+
+
+def _fast_ok(model, st):
+    return (kernels.FUSED_ENABLED and model.dtype == torch.bfloat16 and st.token.device.type == "cuda"
+            and kernels.enabled(st.token.device))
+
+
+def _decode_body_fast(model, st, kv_len):
+    net = model.patcher.model
+    layers = net.model.layers
+    x = net.model.embed_tokens(st.token).view(-1)
+    if kernels.FLASH_ENABLED:
+        mask = None  # the flash-decoding kernel reads the position itself
+    elif model.exact:
+        valid = st.positions[:kv_len] <= st.pos
+        mask = torch.zeros(1, kv_len, dtype=x.dtype, device=x.device).masked_fill_(~valid[None], torch.finfo(x.dtype).min)
+    else:
+        mask = (st.positions[:kv_len] <= st.pos)[None]
+    x, h = kernels.add_rmsnorm(x, None, layers[0].input_layernorm.weight, D.RMS_EPS)
+    for i, (layer, cache) in enumerate(zip(layers, st.caches)):
+        nxt = layers[i + 1].input_layernorm if i + 1 < len(layers) else net.model.norm
+        x, h = D.decode_layer_fast(layer, x, h, st.cos_all, st.sin_all, st.pos, cache, kv_len, mask, model.exact, nxt)
+    st.logits.copy_(F.linear(h, net.lm_head.weight).float()[None])
 
 
 def _decode_body(model, st, kv_len):
+    if _fast_ok(model, st):
+        return _decode_body_fast(model, st, kv_len)
     net = model.patcher.model
     x = net.model.embed_tokens(st.token)
     cos, sin = st.cos_all.index_select(0, st.pos), st.sin_all.index_select(0, st.pos)
@@ -169,30 +205,48 @@ def _decode_body(model, st, kv_len):
     st.logits.copy_(_forward(net, x, cos, sin, st.caches, st.pos, kv_len, mask, model.exact))
 
 
+def _replay(model, st, key, body):
+    """Runs body() through a CUDA graph cached under key (captured on first use)."""
+    graph = model._graphs.get(key)
+    if graph is None:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        mutable = [t for kv in st.caches for t in kv] + [st.pos, st.token, st.step, st.out, st.logits]
+        saved = [t.clone() for t in mutable]  # warm-up writes must not leak
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                body()
+                for t, t0 in zip(mutable, saved):
+                    t.copy_(t0)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=model._graph_pool):
+            body()
+        for t, t0 in zip(mutable, saved):
+            t.copy_(t0)
+        del saved
+        model._graphs[key] = graph
+    graph.replay()
+
+
 def _decode_step(model, st, kv_len):
     if not model.use_cuda_graph or st.token.device.type != "cuda":
         _decode_body(model, st, kv_len)
         return
-    graph = model._graphs.get(kv_len)
-    if graph is None:
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        saved = [(k.clone(), v.clone()) for k, v in st.caches]  # warm-up writes must not leak
-        pos = st.pos.clone()
-        with torch.cuda.stream(stream):
-            for _ in range(2):
-                _decode_body(model, st, kv_len)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=model._graph_pool):
-            _decode_body(model, st, kv_len)
-        for (k, v), (k0, v0) in zip(st.caches, saved):
-            k.copy_(k0)
-            v.copy_(v0)
-        st.pos.copy_(pos)
-        del saved
-        model._graphs[kv_len] = graph
-    graph.replay()
+    _replay(model, st, kv_len, lambda: _decode_body(model, st, kv_len))
+
+
+def _multi_body(model, st, greedy):
+    """MULTI fused decode steps with sampling on the GPU: greedy argmax or Gumbel-max at temperature st.temp
+    (same distribution as softmax sampling). Appends to st.out at st.step and advances token/pos/step."""
+    for j in range(MULTI):
+        _decode_body_fast(model, st, st.max_len)
+        logits = st.logits if greedy else st.logits / st.temp + st.noise[j:j + 1]
+        tok = logits.argmax(dim=-1)
+        st.out.index_copy_(0, st.step, tok)
+        st.token.copy_(tok.view(1, 1))
+        st.pos.add_(1)
+        st.step.add_(1)
 
 
 class _Sampler:
@@ -277,7 +331,10 @@ def generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1
         else:
             logits = _forward_prefill_sdpa(net, embeds[None], cos, sin, st.caches, positions, n_prompt)
         sampler = _Sampler(temperature, top_p, top_k, repetition_penalty, seed, prompt, device)
-        out = torch.zeros(max_new_tokens, dtype=torch.long, device=device)
+        fast_attn = _fast_ok(model, st) and kernels.FLASH_ENABLED  # one graph for all positions
+        multi = (fast_attn and kernels.MULTISTEP_ENABLED and model.use_cuda_graph and type(sampler) is _Sampler
+                 and sampler.seen is None and top_k <= 0 and top_p >= 1.0)
+        out = st.out[:max_new_tokens] if multi else torch.zeros(max_new_tokens, dtype=torch.long, device=device)
         token = sampler(logits)
         out[0] = token[0]
         sync()
@@ -287,13 +344,27 @@ def generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1
         done = False
         step = 1
         streamed, last_stream = [], 0.0
+        if multi:
+            st.temp.fill_(max(temperature, 1e-6))
+            key = ("multi", sampler.greedy)
         while step < max_new_tokens and not done:
             chunk_end = min(max_new_tokens, step + CHECK_EVERY)
-            for s in range(step, chunk_end):
+            s = step
+            if multi and s + MULTI <= chunk_end:
+                st.token.copy_(out[s - 1].view(1, 1))
+                st.pos.fill_(n_prompt + s - 1)
+                st.step.fill_(s)
+                while s + MULTI <= chunk_end:
+                    if not sampler.greedy:
+                        u = torch.rand(MULTI, D.VOCAB, device=device, generator=sampler.generator)
+                        st.noise.copy_(-torch.log(-torch.log(u.clamp_(1e-20, 1.0 - 1e-7))))
+                    _replay(model, st, key, lambda: _multi_body(model, st, sampler.greedy))
+                    s += MULTI
+            for s in range(s, chunk_end):
                 pos = n_prompt + s - 1
                 st.token.copy_(out[s - 1].view(1, 1))
                 st.pos.fill_(pos)
-                kv_len = min(st.max_len, -(-(pos + 1) // BUCKET) * BUCKET)
+                kv_len = st.max_len if fast_attn else min(st.max_len, -(-(pos + 1) // BUCKET) * BUCKET)
                 _decode_step(model, st, kv_len)
                 out[s] = sampler(st.logits)[0]
             hits = (out[step - 1:chunk_end] == EOS).nonzero()
@@ -326,9 +397,7 @@ def _forward_prefill_sdpa(net, x, cos, sin, caches, positions, n):
         attn = layer.self_attn
         h = layer.input_layernorm(x)
         b = h.shape[0]
-        q = attn.q_proj(h).view(b, n, D.HEADS, D.HEAD_DIM).transpose(1, 2)
-        k = attn.k_proj(h).view(b, n, D.HEADS, D.HEAD_DIM).transpose(1, 2)
-        v = attn.v_proj(h).view(b, n, D.HEADS, D.HEAD_DIM).transpose(1, 2)
+        q, k, v = attn.qkv_proj(h).view(b, n, 3, D.HEADS, D.HEAD_DIM).permute(2, 0, 3, 1, 4).unbind(0)
         c, s = cos[None, None], sin[None, None]
         q = q * c + D._rotate_half(q) * s
         k = k * c + D._rotate_half(k) * s
