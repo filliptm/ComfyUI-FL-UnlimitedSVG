@@ -80,8 +80,8 @@ Measured on an RTX PRO 6000 Blackwell Max-Q (bf16, model loaded, warm), decoding
 | Decode speed | Logo (2K tokens) | Painted house (16K tokens) |
 |---|---|---|
 | Reference Transformers pipeline | about 55 tok/s | slower |
-| PyTorch path (no Triton) | 361 tok/s | 322 tok/s |
-| Triton fast path (default when Triton is installed) | 887 tok/s | 699 tok/s |
+| PyTorch path (v1.0.0, or no Triton) | 361 tok/s | 322 tok/s |
+| Triton fast path (v1.1.0, default when Triton is installed) | 875-889 tok/s | 691-697 tok/s |
 
 - The fast path uses fused Triton kernels for single-token decode: MoE experts read in place, fused RMSNorm/RoPE/KV-cache write/SiLU, autotuned GEMV, flash-decoding attention over the live length, several decode steps plus sampling per CUDA-graph replay, and a parallel graph branch for the shared experts. It keeps the original rounding points; only summation order changes.
 - Triton is optional. Without it (or with `FL_USVG_DISABLE_TRITON=1`) the pack uses the PyTorch path. On Windows install `triton-windows` to get the fast path. bf16 needs an RTX 30 series or newer GPU.
@@ -91,6 +91,11 @@ Measured on an RTX PRO 6000 Blackwell Max-Q (bf16, model loaded, warm), decoding
 ## Accuracy
 
 The port was checked against the upstream `infer_hf.py` pipeline on the same input. The SAM encoder, the CLIP encoder and the language model match the upstream modules bit for bit in the same PyTorch build, and incremental (graph) decoding matches a full forward pass exactly in fp32. In bf16, the language model's logits are rounded to bf16, so many next-token choices are exact ties; different PyTorch builds or kernels (including upstream's own code on different torch versions) can break those ties differently, and greedy outputs then diverge after a few hundred tokens while staying equivalent drawings.
+
+## Changelog
+
+- **v1.1.0**: fast decode path with optional Triton kernels: 2.4x faster on short SVGs (logo 361 -> 875 tok/s warm) and 2.2x on long ones (16K-token house 322 -> 691 tok/s), same VRAM. Works under ComfyUI's default cudaMallocAsync allocator. Falls back to the v1.0.0 PyTorch path when Triton is missing (or with `FL_USVG_DISABLE_TRITON=1`).
+- **v1.0.0**: first release: native ComfyUI port of Unlimited-SVG with CUDA-graph decoding, live SVG preview on the node, Rasterize and Save SVG nodes.
 
 ## Requirements
 
