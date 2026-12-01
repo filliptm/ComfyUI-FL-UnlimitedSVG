@@ -1,0 +1,105 @@
+# FL UnlimitedSVG
+
+Image-to-SVG vectorization for ComfyUI, powered by Baidu's [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG). The model redraws any image (logos, icons, diagrams, illustrations, photos) as a structured, editable SVG: named groups, paths, gradients. It is built on DeepSeek-OCR: a SAM ViT-B + CLIP-L encoder compresses the image to 1,057 tokens, and a 3B mixture-of-experts language model (about 0.6B active per token) writes the SVG code.
+
+This pack is a native port. The encoder and language model are reimplemented on ComfyUI's own torch ops, with a static KV cache and CUDA-graph decoding, so it needs no `transformers`, no `trust_remote_code` and no vLLM, and it writes SVG tokens about 6x faster than the reference Transformers pipeline.
+
+[![Unlimited-SVG](https://img.shields.io/badge/Unlimited--SVG-GitHub-blue?style=for-the-badge&logo=github&logoColor=white)](https://github.com/baidu/Unlimited-SVG)
+[![Weights](https://img.shields.io/badge/Unlimited--SVG-HuggingFace-yellow?style=for-the-badge&logo=huggingface&logoColor=white)](https://huggingface.co/baidu/Unlimited-SVG)
+[![Patreon](https://img.shields.io/badge/Patreon-Support%20Me-F96854?style=for-the-badge&logo=patreon&logoColor=white)](https://www.patreon.com/Machinedelusions)
+
+![Unlimited-SVG: input, SVG, vector zoom](assets/unlimited_svg.gif)
+
+![FL UnlimitedSVG node graph](assets/workflow.png)
+
+## Features
+
+- **Image to editable SVG**: any `IMAGE` in; batches are vectorized image by image
+- **Native ComfyUI `SVG` output**: works with core nodes such as **Save SVG**, plus a rasterized `IMAGE` preview and the raw SVG text
+- **Fast decoding**: static KV cache and CUDA graphs, about 290 to 350 tokens/s on an RTX PRO 6000 versus about 55 for the reference
+- **Automatic model download**: the loader fetches the pinned checkpoint from Hugging Face on first run
+- **Crop to image**: the model draws on a padded square canvas; the SVG is re-framed to your image's own aspect ratio (optional)
+- **Transparency aware**: connect the Load Image `MASK` and transparent pixels are composited onto white, like upstream
+- **Resolution-free rendering**: rasterize any SVG at up to 16K with resvg
+- **ComfyUI memory management**: the model loads and offloads through ComfyUI's model manager; generation can be interrupted
+
+## Nodes
+
+| Node | Description |
+|------|-------------|
+| **FL UnlimitedSVG Model Loader** | Downloads (if needed) and loads Unlimited-SVG |
+| **FL UnlimitedSVG Vectorize** | Image to SVG; outputs `SVG`, a rasterized preview `IMAGE` and the SVG text |
+| **FL UnlimitedSVG Rasterize** | Renders `SVG` to an `IMAGE` at any size |
+| **FL UnlimitedSVG Save SVG** | Writes plain `.svg` files to the output folder and previews them on the node |
+
+## Installation
+
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/filliptm/ComfyUI-FL-UnlimitedSVG.git
+cd ComfyUI-FL-UnlimitedSVG
+pip install -r requirements.txt
+```
+
+Or search for `ComfyUI-FL-UnlimitedSVG` in ComfyUI Manager.
+
+## Models
+
+On first execution, **FL UnlimitedSVG Model Loader** downloads [`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG) into `ComfyUI/models/unlimited_svg/Unlimited-SVG`:
+
+| File | Size |
+|------|------|
+| `model-00001-of-000001.safetensors` | 6.7 GB |
+| `tokenizer.json`, `config.json`, `LICENSE` | 10 MB |
+
+Disable `download_if_missing` to require files you placed there yourself. The folder can also be set with an `unlimited_svg:` entry in `extra_model_paths.yaml`.
+
+## Quick Start
+
+1. Load the example workflow [`examples/unlimited_svg_vectorize.json`](examples/unlimited_svg_vectorize.json).
+2. Pick an image in **Load Image**. For photos and paintings, set `temperature` to about 0.6.
+3. Queue. The SVG lands in `output/UnlimitedSVG/`.
+
+## Settings
+
+- `temperature` (default 0): 0 is greedy decoding, the upstream default and the best choice for logos, icons, CAD drawings, diagrams and charts (upstream suggests 0 to 0.3). For photos and natural scenes upstream suggests 0.5 to 0.8.
+- `seed`: only used when `temperature` is above 0.
+- `max_new_tokens` (default 30000, as upstream): an upper bound. A logo takes about 2K tokens and a detailed illustration about 15K to 25K. If the limit is hit, the open tags are closed and the partial drawing is returned.
+- `crop_to_image` (default on): the model always draws on a 1024 x 1024 canvas covering the image padded to a 2048 px square. On re-frames the `viewBox` to the original image area; off keeps the raw canvas exactly as written.
+- `top_p`, `top_k`, `repetition_penalty`: sampling controls, off by default as upstream. A small `repetition_penalty` such as 1.02 can break the rare greedy loop on busy images, at the cost of slightly bent coordinates.
+- `preview_size`: long edge of the rasterized preview.
+- `precision` (loader): `bf16` (6.7 GB) is the upstream precision; `fp32` (13.4 GB) rounds less, so greedy runs depend less on near-tied tokens, and is about 25% slower.
+- `cuda_graphs` (loader): on by default; off only for debugging.
+
+## Performance
+
+Measured on an RTX PRO 6000 Blackwell Max-Q (bf16, model loaded):
+
+| Input | Tokens | Encode + prefill | Decode | Reference (Transformers) |
+|---|---|---|---|---|
+| Baidu/ERNIE logo, greedy | 1,949 | 0.25 s | 5.6 s (347 tok/s) | 33 s (55 tok/s) |
+| Painted house 2032x2544, temperature 0.6 | 18,837 | 1.5 s | 66 s (286 tok/s) | about 6 min |
+
+- The first run at a new length captures CUDA graphs (a few seconds once per 1,024-token bucket); later runs reuse them.
+- Peak VRAM is about 10 GB in bf16 (6.7 GB of weights plus a 2 GB KV cache at the 30K-token limit), about 20 GB in fp32.
+- Speed drops slowly with length, because attention grows with the KV cache.
+
+## Accuracy
+
+The port was checked against the upstream `infer_hf.py` pipeline on the same input. The SAM encoder, the CLIP encoder and the language model match the upstream modules bit for bit in the same PyTorch build, and incremental (graph) decoding matches a full forward pass exactly in fp32. In bf16, the language model's logits are rounded to bf16, so many next-token choices are exact ties; different PyTorch builds or kernels (including upstream's own code on different torch versions) can break those ties differently, and greedy outputs then diverge after a few hundred tokens while staying equivalent drawings.
+
+## Requirements
+
+- NVIDIA GPU with bf16 support (RTX 30 series or newer), 12 GB VRAM recommended
+- Python 3.10+
+- `resvg-py` for rasterizing (installed by `requirements.txt`)
+
+## Credits
+
+- [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG) by Baidu, built on [DeepSeek-OCR](https://github.com/deepseek-ai/DeepSeek-OCR)
+- The encoder and language model in `modules/` are reimplemented from the upstream code; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+- SVG rendering by [resvg](https://github.com/linebender/resvg)
+
+## License
+
+MIT, matching the upstream Unlimited-SVG code and weights (Copyright (c) 2026 Baidu). The weights are downloaded from Hugging Face and not redistributed here.

@@ -1,0 +1,4 @@
+huggingface_hub
+safetensors>=0.4
+tokenizers>=0.20
+resvg-py>=0.5

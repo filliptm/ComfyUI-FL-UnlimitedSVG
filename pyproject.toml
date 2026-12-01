@@ -1,0 +1,24 @@
+[project]
+name = "ComfyUI-FL-UnlimitedSVG"
+description = "Baidu Unlimited-SVG image-to-SVG vectorization for ComfyUI: native port with CUDA-graph decoding (~6x faster than the reference), SVG output, rasterize and save nodes, automatic model download"
+version = "1.0.0"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = [
+    "huggingface_hub",
+    "safetensors>=0.4",
+    "tokenizers>=0.20",
+    "resvg-py>=0.5",
+]
+classifiers = [
+    "Environment :: GPU :: NVIDIA CUDA",
+]
+
+[project.urls]
+Repository = "https://github.com/filliptm/ComfyUI-FL-UnlimitedSVG"
+"Bug Tracker" = "https://github.com/filliptm/ComfyUI-FL-UnlimitedSVG/issues"
+
+[tool.comfy]
+PublisherId = "machinedelusions"
+DisplayName = "ComfyUI-FL-UnlimitedSVG"
+Icon = "https://avatars.githubusercontent.com/u/55672949"
