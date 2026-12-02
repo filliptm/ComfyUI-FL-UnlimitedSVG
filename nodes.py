@@ -10,14 +10,20 @@ from comfy_api.latest import io, ui
 
 from .modules import (
     PRECISIONS,
+    complete_missing_regions,
     crop_to_frame,
     ensure_model_files,
     extract_svg,
+    generate_svg_candidates,
     generate_svg_text,
     is_valid,
+    list_loras,
     load_unlimited_svg,
+    optimize_svg_colors,
     padding_box,
     rasterize,
+    resolve_lora_path,
+    score_svg,
     svg_size,
     to_pil,
 )
@@ -77,14 +83,33 @@ class FLUnlimitedSVGModelLoader(io.ComfyNode):
                     default=True,
                     tooltip="Capture decode steps in CUDA graphs. Several times faster token generation; turn off only for debugging.",
                 ),
+                io.Combo.Input(
+                    "lora",
+                    options=list_loras(),
+                    default="none",
+                    optional=True,
+                    tooltip="Optional LoRA adapter from models/unlimited_svg/loras/. Merged at load time for zero runtime slowdown.",
+                ),
+                io.Float.Input(
+                    "lora_strength",
+                    default=1.0,
+                    min=-2.0,
+                    max=2.0,
+                    step=0.05,
+                    optional=True,
+                    tooltip="Merge strength for the selected LoRA adapter.",
+                ),
             ],
             outputs=[UnlimitedSVGModelIO.Output("model")],
         )
 
     @classmethod
-    def execute(cls, download_if_missing, precision, cuda_graphs):
+    def execute(cls, download_if_missing, precision, cuda_graphs, lora="none", lora_strength=1.0):
         weights, tokenizer = ensure_model_files(download_if_missing)
-        return io.NodeOutput(load_unlimited_svg(weights, tokenizer, precision, cuda_graphs))
+        lora_path = resolve_lora_path(lora)
+        return io.NodeOutput(
+            load_unlimited_svg(weights, tokenizer, precision, cuda_graphs, lora_path=lora_path, lora_strength=lora_strength)
+        )
 
 
 class FLUnlimitedSVGVectorize(io.ComfyNode):
@@ -94,13 +119,13 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
             node_id="FLUnlimitedSVGVectorize",
             display_name="FL UnlimitedSVG Vectorize",
             category=CATEGORY,
-            description="Redraw an image as a structured, editable SVG (groups, paths, gradients). The image is padded to a 2048 px square; the model writes SVG code token by token, so time grows with drawing complexity. Batches are vectorized image by image.",
+            description="Redraw an image as a structured, editable SVG (groups, paths, gradients). Supports live loop-recovery, Best-of-N visual reranking, color/gradient polish, and error-guided region completion.",
             search_aliases=["svg", "vectorize", "vector", "image to svg", "trace", "unlimited svg"],
             inputs=[
                 UnlimitedSVGModelIO.Input("model"),
                 io.Image.Input("images"),
                 io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF, control_after_generate=True,
-                             tooltip="Only used when temperature > 0."),
+                             tooltip="Only used when temperature > 0 or candidates > 1."),
                 io.Float.Input(
                     "temperature",
                     default=0.0,
@@ -132,6 +157,14 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
                              tooltip="Long edge of the rasterised preview IMAGE output."),
                 io.Mask.Input("mask", optional=True,
                               tooltip="Alpha from Load Image. Transparent pixels are composited onto white before vectorizing, like upstream."),
+                io.Int.Input("candidates", default=1, min=1, max=8, optional=True,
+                             tooltip="Best-of-N visual reranking. Generates N candidates sharing encode/prefill and picks the highest visual + completeness match."),
+                io.Boolean.Input("loop_guard", default=True, optional=True,
+                                 tooltip="Detects repeating path/coordinate loops mid-generation and rolls back the KV cache to recover cleanly."),
+                io.Float.Input("color_refine", default=0.0, min=0.0, max=1.0, step=0.05, optional=True,
+                               tooltip="Post-generation color & gradient stop polish (0 = off, 0.85 recommended). Strictly gated to never reduce visual score."),
+                io.Int.Input("detail_patches", default=0, min=0, max=4, optional=True,
+                             tooltip="Error-guided region completion passes (0 = off, 1-2 recommended for complex photos). Re-vectorizes missed/high-error regions at full resolution."),
             ],
             outputs=[
                 io.SVG.Output("svg"),
@@ -143,36 +176,71 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
 
     @classmethod
     def execute(cls, model, images, seed, temperature, max_new_tokens, crop_to_image, top_p=1.0, top_k=0,
-                repetition_penalty=1.0, preview_size=1024, mask=None):
+                repetition_penalty=1.0, preview_size=1024, mask=None, candidates=1, loop_guard=True,
+                color_refine=0.0, detail_patches=0):
         texts, previews = [], []
         node_id = cls.hidden.unique_id if cls.hidden is not None else None
         batch = images.shape[0]
-        pbar = comfy.utils.ProgressBar(images.shape[0] * max_new_tokens)
-        for i in range(images.shape[0]):
+        total_steps_per_img = max_new_tokens * max(1, candidates)
+        pbar = comfy.utils.ProgressBar(batch * total_steps_per_img)
+        for i in range(batch):
             m = None
             if mask is not None:
                 m = mask[min(i, mask.shape[0] - 1)]
             pil = to_pil(images[i], m)
-            done = i * max_new_tokens
+            done = i * total_steps_per_img
             timings = {}
             _send_live(node_id, stage="start", index=i, batch=batch, aspect=pil.size[0] / pil.size[1])
 
             def stream(text, tokens, seconds, i=i, pil=pil):
-                partial, _ = extract_svg(text)
+                partial, _ = extract_svg(text, repair=False)
                 if partial and crop_to_image:
                     partial = crop_to_frame(partial, padding_box(*pil.size))
                 _send_live(node_id, stage="stream", index=i, batch=batch, text=text, svg=partial, tokens=tokens,
                            tps=tokens / max(seconds, 1e-6))
-            raw, _ = generate_svg_text(
-                model, pil, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k,
-                repetition_penalty=repetition_penalty, seed=seed + i, timings=timings,
-                progress=lambda step, total: pbar.update_absolute(done + step), stream=stream,
-            )
-            svg, complete = extract_svg(raw)
+
+            if candidates > 1:
+                cands = generate_svg_candidates(
+                    model, pil, n_candidates=candidates, max_new_tokens=max_new_tokens, temperature=temperature,
+                    top_p=top_p, top_k=top_k, repetition_penalty=repetition_penalty, seed=seed + i,
+                    loop_guard=loop_guard, timings=timings,
+                    progress=lambda step, total: pbar.update_absolute(done + step), stream=stream,
+                )
+                best_svg, best_raw, best_complete, best_score = "", "", False, -1e9
+                for raw_c, _, meta_c in cands:
+                    svg_c, comp_c = extract_svg(raw_c, repair=True)
+                    if svg_c and crop_to_image:
+                        svg_c = crop_to_frame(svg_c, padding_box(*pil.size))
+                    sc = score_svg(pil, svg_c)["composite"] if svg_c else -1e9
+                    if not comp_c:
+                        sc -= 5.0
+                    logging.info(
+                        "UnlimitedSVG candidate %d/%d (seed=%d, temp=%.2f): %d tokens, score=%.2f, complete=%s",
+                        meta_c["candidate"] + 1, candidates, meta_c["seed"], meta_c["temperature"],
+                        meta_c["tokens"], sc, comp_c,
+                    )
+                    if sc > best_score:
+                        best_svg, best_raw, best_complete, best_score = svg_c, raw_c, comp_c, sc
+                svg, raw, complete = best_svg, best_raw, best_complete
+            else:
+                raw, _ = generate_svg_text(
+                    model, pil, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k,
+                    repetition_penalty=repetition_penalty, seed=seed + i, loop_guard=loop_guard, timings=timings,
+                    progress=lambda step, total: pbar.update_absolute(done + step), stream=stream,
+                )
+                svg, complete = extract_svg(raw, repair=True)
+                if svg and crop_to_image:
+                    svg = crop_to_frame(svg, padding_box(*pil.size))
+
             if not complete:
                 logging.warning("UnlimitedSVG: generation stopped before </svg> (%d tokens); returning a closed-off partial SVG.", timings["tokens"])
-            if svg and crop_to_image:
-                svg = crop_to_frame(svg, padding_box(*pil.size))
+            if svg and color_refine > 0.0:
+                svg, _ = optimize_svg_colors(pil, svg, strength=color_refine)
+            if svg and detail_patches > 0:
+                svg, _ = complete_missing_regions(
+                    model, pil, svg, max_patches=detail_patches,
+                    temperature=max(temperature, 0.45), seed=seed + i, color_strength=max(color_refine, 0.75),
+                )
             if svg and not is_valid(svg):
                 logging.warning("UnlimitedSVG: output is not well-formed XML; the raw text is passed through.")
             logging.info(
@@ -190,7 +258,7 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
             w, h = svg_size(svg) if svg else pil.size
             scale = preview_size / max(w, h)
             previews.append(rasterize(svg, max(1, round(w * scale)), max(1, round(h * scale))) if svg else torch.ones(round(h * scale), round(w * scale), 3))
-            pbar.update_absolute((i + 1) * max_new_tokens)
+            pbar.update_absolute((i + 1) * total_steps_per_img)
         if any(p.shape != previews[0].shape for p in previews):
             target = previews[0].shape[:2]
             previews = [comfy.utils.common_upscale(p.movedim(-1, 0)[None], target[1], target[0], "lanczos", "disabled")[0].movedim(0, -1) for p in previews]

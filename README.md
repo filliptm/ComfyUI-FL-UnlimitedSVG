@@ -76,6 +76,11 @@ Disable `download_if_missing` to require files you placed there yourself. The fo
 - Live preview: the node panel updates about three times a second while tokens are written. The partial SVG is closed off so it renders; streaming costs no measurable speed. It shows in the browser tab that queued the run.
 - `precision` (loader): `bf16` (6.7 GB) is the upstream precision; `fp32` (13.4 GB) rounds less, so greedy runs depend less on near-tied tokens, and is about 25% slower.
 - `cuda_graphs` (loader): on by default; off only for debugging.
+- `lora` / `lora_strength` (loader, optional): load a LoRA `.safetensors` adapter from `ComfyUI/models/unlimited_svg/loras/`. Merged into the weights at load time for zero runtime overhead.
+- `candidates` (optional, default 1): Best-of-N visual reranking. Shares image encoding and prompt prefill KV cache across N rollouts and automatically selects the highest visual + completeness match (LPIPS/SSIM/edge/Lab + worst-patch completeness).
+- `loop_guard` (optional, default on): detects repeating path/coordinate loops mid-generation and rolls back the KV cache with a localized recovery burst so drawings finish cleanly instead of looping to the token limit.
+- `color_refine` (optional, default 0; 0.85 recommended): fast 24-bit ID-map color and gradient stop polish, strictly score-gated to never reduce visual fidelity.
+- `detail_patches` (optional, default 0; 1-2 for complex scenes): error-guided region completion that re-vectorizes missed/high-error areas at full resolution and blends them via a Gaussian-feathered SVG mask, strictly score-gated.
 
 ## Performance
 
@@ -98,6 +103,7 @@ The port was checked against the upstream `infer_hf.py` pipeline on the same inp
 
 ## Changelog
 
+- **v1.2.0**: quality & completeness upgrade: live repetition loop-guard with KV-cache rollback, XML/tag balancer and missing `<defs>` reference auto-repair, shared-prefill Best-of-N visual reranking (`candidates`), fast 24-bit ID-map color/gradient stop polish (`color_refine`), Gaussian-feathered error-guided region completion (`detail_patches`), and zero-overhead load-time LoRA merging (`models/unlimited_svg/loras/`).
 - **v1.1.0**: fast decode path with optional Triton kernels: 2.4x faster on short SVGs (logo 361 -> 875 tok/s warm) and 2.2x on long ones (16K-token house 322 -> 691 tok/s), same VRAM. Works under ComfyUI's default cudaMallocAsync allocator. Falls back to the v1.0.0 PyTorch path when Triton is missing (or with `FL_USVG_DISABLE_TRITON=1`).
 - **v1.0.0**: first release: native ComfyUI port of Unlimited-SVG with CUDA-graph decoding, live SVG preview on the node, Rasterize and Save SVG nodes.
 
