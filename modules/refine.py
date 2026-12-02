@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 from PIL import Image
 
-from .model import generate_svg_text, padding_box
+from .model import generate_svg_refinement, generate_svg_text, padding_box
 from .scoring import score_svg, spatial_error_map
 from .svg import crop_to_frame, extract_svg, is_valid, rasterize_rgb, repair_svg, svg_viewbox
 
@@ -119,9 +119,19 @@ def _build_id_map_svg(root, n_items):
     return ET.tostring(clone, encoding="unicode")
 
 
+def _gradient_has_alpha_fade(grad_elem):
+    """True if any stop in this gradient fades to semi-transparency (glows, sparkles, soft shadows)."""
+    for s in grad_elem:
+        if _local_tag(s.tag) == "stop" and _parse_float(s.get("stop-opacity"), 1.0) < 0.65:
+            return True
+    return False
+
+
 def _fit_gradient_stops(grad_elem, ys, xs, tgt_pixels, strength=0.85):
     """Fits the <stop> colors of a linearGradient or radialGradient directly from target pixels (N, 3)
     at image coords (ys, xs) using smooth kernel regression along the gradient axis."""
+    if _gradient_has_alpha_fade(grad_elem):
+        return False
     stops = [c for c in grad_elem if _local_tag(c.tag) == "stop"]
     if not stops or len(tgt_pixels) < 16:
         return False
@@ -486,3 +496,268 @@ def complete_missing_regions(model, target_pil, svg_text, max_patches=2, error_t
         "score_before": init_score,
         "score_after": cur_score["composite"],
     }
+
+
+def _group_id_map(root, groups):
+    """Renders top-level semantic groups with unique flat 24-bit colors to locate each group's visible pixels."""
+    clone = copy.deepcopy(root)
+    # Identify target groups by their tree index among direct children of <svg>
+    target_indices = {idx for idx, _ in groups}
+    for ci, child in enumerate(list(clone)):
+        lt = _local_tag(child.tag)
+        if lt in _SKIP_CONTAINERS:
+            continue
+        if ci in target_indices:
+            gid = ci + 1
+            hex_id = f"#{gid:06x}"
+            for el in child.iter():
+                for attr in ("opacity", "fill-opacity", "stroke-opacity", "filter", "style"):
+                    if attr in el.attrib:
+                        del el.attrib[attr]
+                if _local_tag(el.tag) in _DRAWABLE_TAGS:
+                    el.set("shape-rendering", "crispEdges")
+                    fill = (el.get("fill") or "").strip().lower()
+                    stroke = (el.get("stroke") or "").strip().lower()
+                    if fill == "none" and stroke and stroke != "none":
+                        el.set("fill", "none")
+                        el.set("stroke", hex_id)
+                    else:
+                        el.set("fill", hex_id)
+                        el.set("stroke", "none")
+        else:
+            # Render non-target groups in black so occlusion stays accurate
+            for el in child.iter():
+                if _local_tag(el.tag) in _DRAWABLE_TAGS:
+                    el.set("fill", "#000000")
+                    el.set("stroke", "none")
+    return ET.tostring(clone, encoding="unicode")
+
+
+def _compose_transform(orig_tf, dx, dy, cx, cy, sx=1.0, sy=1.0):
+    parts = []
+    if abs(dx) > 1e-3 or abs(dy) > 1e-3:
+        parts.append(f"translate({dx:.2f} {dy:.2f})")
+    if abs(sx - 1.0) > 1e-3 or abs(sy - 1.0) > 1e-3:
+        parts.append(f"translate({cx:.2f} {cy:.2f}) scale({sx:.4f} {sy:.4f}) translate({-cx:.2f} {-cy:.2f})")
+    if orig_tf:
+        parts.append(orig_tf.strip())
+    return " ".join(parts)
+
+
+def optimize_svg_geometry(target_pil, svg_text, strength=0.6, max_groups=8, eval_long_edge=320, use_lpips=True):
+    """Coarse-to-fine coordinate-descent geometry snapping for the highest-error semantic groups.
+    Optimizes small (dx, dy) translations and gentle (sx, sy) scaling around each group's centroid
+    to snap drifted outlines onto target edges while keeping 100% clean editable vector SVG.
+    Strictly gated by full-image visual score."""
+    if not svg_text or strength <= 0.0 or not is_valid(svg_text):
+        return svg_text, {"applied": False, "groups_moved": 0}
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return svg_text, {"applied": False, "groups_moved": 0}
+
+    vx, vy, vw, vh = svg_viewbox(svg_text)
+    # Candidate semantic groups: direct children <g> of <svg> excluding background/ground-shadows
+    skip_words = ("background", "bg", "wall", "floor", "sky", "shadow")
+    groups = []
+    for ci, child in enumerate(list(root)):
+        if _local_tag(child.tag) != "g":
+            continue
+        gid_name = (child.get("id") or "").lower()
+        if any(w in gid_name for w in skip_words):
+            continue
+        groups.append((ci, child))
+    if not groups:
+        return svg_text, {"applied": False, "groups_moved": 0}
+
+    w, h = target_pil.size
+    scale = eval_long_edge / max(w, h)
+    ew, eh = max(64, round(w * scale)), max(64, round(h * scale))
+    err_map, tgt_rgb, _ = spatial_error_map(target_pil, svg_text, long_edge=eval_long_edge)
+    eh, ew = err_map.shape
+
+    id_svg = _group_id_map(root, groups)
+    id_rgb, ok = rasterize_rgb(id_svg, ew, eh, background="#000000")
+    if not ok:
+        return svg_text, {"applied": False, "groups_moved": 0}
+    id_map = (
+        (id_rgb[..., 0].astype(np.int32) << 16)
+        | (id_rgb[..., 1].astype(np.int32) << 8)
+        | id_rgb[..., 2].astype(np.int32)
+    )
+
+    # Rank groups by mean local error * sqrt(area) so we focus on visibly drifted foreground groups
+    ranked = []
+    for ci, child in groups:
+        mask = id_map == (ci + 1)
+        area = int(mask.sum())
+        if area < 40 or area > int(0.65 * ew * eh):
+            continue
+        ys, xs = np.nonzero(mask)
+        local_err = float(err_map[mask].mean())
+        cx_svg = vx + (float(xs.mean()) / ew) * vw
+        cy_svg = vy + (float(ys.mean()) / eh) * vh
+        # Padded bounding box in eval pixels for fast local scoring
+        pad_px = max(12, int(0.05 * max(ew, eh)))
+        by0, by1 = max(0, int(ys.min()) - pad_px), min(eh, int(ys.max()) + pad_px)
+        bx0, bx1 = max(0, int(xs.min()) - pad_px), min(ew, int(xs.max()) + pad_px)
+        ranked.append((local_err * (area ** 0.25), ci, child, cx_svg, cy_svg, (bx0, by0, bx1, by1)))
+    ranked.sort(key=lambda t: t[0], reverse=True)
+    if not ranked:
+        return svg_text, {"applied": False, "groups_moved": 0}
+
+    tgt_f = tgt_rgb.astype(np.float32)
+    # Precompute target Sobel magnitude for fast edge alignment inside each group's crop
+    tgt_gray = (0.299 * tgt_f[..., 0] + 0.587 * tgt_f[..., 1] + 0.114 * tgt_f[..., 2]) / 255.0
+    from .scoring import _sobel_mag
+    tgt_edge = _sobel_mag(tgt_gray)
+
+    def _local_loss(cand_svg, box):
+        bx0, by0, bx1, by1 = box
+        ren, rok = rasterize_rgb(cand_svg, ew, eh)
+        if not rok:
+            return 1e9
+        rf = ren[by0:by1, bx0:bx1].astype(np.float32)
+        tf = tgt_f[by0:by1, bx0:bx1]
+        l1 = float(np.abs(rf - tf).mean())
+        rg = (0.299 * rf[..., 0] + 0.587 * rf[..., 1] + 0.114 * rf[..., 2]) / 255.0
+        re_mag = _sobel_mag(rg)
+        te_mag = tgt_edge[by0:by1, bx0:bx1]
+        edge_l1 = float(np.abs(re_mag - te_mag).mean()) * 40.0
+        return l1 + edge_l1
+
+    base_score = score_svg(target_pil, svg_text, eval_long_edge=384, use_lpips=use_lpips)
+    max_shift = max(4.0, 12.0 * float(strength))
+    steps = [max_shift, max_shift * 0.5, max_shift * 0.25]
+    moved = 0
+
+    for _, ci, child, cx_svg, cy_svg, box in ranked[:max_groups]:
+        orig_tf = child.get("transform")
+        cur_svg = ET.tostring(root, encoding="unicode")
+        best_loss = _local_loss(cur_svg, box)
+        start_loss = best_loss
+        best_params = (0.0, 0.0, 1.0, 1.0)
+
+        # Coarse-to-fine translation search
+        dx, dy, sx, sy = 0.0, 0.0, 1.0, 1.0
+        for stp in steps:
+            improved = False
+            for ddx, ddy in ((stp, 0), (-stp, 0), (0, stp), (0, -stp)):
+                cand_dx, cand_dy = dx + ddx, dy + ddy
+                child.set("transform", _compose_transform(orig_tf, cand_dx, cand_dy, cx_svg, cy_svg, sx, sy))
+                loss = _local_loss(ET.tostring(root, encoding="unicode"), box)
+                if loss < best_loss - 0.15:
+                    best_loss = loss
+                    best_params = (cand_dx, cand_dy, sx, sy)
+                    improved = True
+            if improved:
+                dx, dy, sx, sy = best_params
+
+        # Gentle isotropic/anisotropic scale polish (+/- 4%)
+        for dsx, dsy in ((1.04, 1.04), (0.96, 0.96), (1.03, 1.0), (0.97, 1.0), (1.0, 1.03), (1.0, 0.97)):
+            cand_sx, cand_sy = sx * dsx, sy * dsy
+            child.set("transform", _compose_transform(orig_tf, dx, dy, cx_svg, cy_svg, cand_sx, cand_sy))
+            loss = _local_loss(ET.tostring(root, encoding="unicode"), box)
+            if loss < best_loss - 0.15:
+                best_loss = loss
+                best_params = (dx, dy, cand_sx, cand_sy)
+        dx, dy, sx, sy = best_params
+
+        if best_loss < start_loss * 0.985 and (abs(dx) > 0.1 or abs(dy) > 0.1 or abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005):
+            child.set("transform", _compose_transform(orig_tf, dx, dy, cx_svg, cy_svg, sx, sy))
+            moved += 1
+        else:
+            if orig_tf is None:
+                if "transform" in child.attrib:
+                    del child.attrib["transform"]
+            else:
+                child.set("transform", orig_tf)
+
+    if moved == 0:
+        return svg_text, {"applied": False, "groups_moved": 0}
+    cand_svg = ET.tostring(root, encoding="unicode")
+    if not is_valid(cand_svg):
+        return svg_text, {"applied": False, "groups_moved": 0}
+    new_score = score_svg(target_pil, cand_svg, eval_long_edge=384, use_lpips=use_lpips)
+    if new_score["composite"] > base_score["composite"] + 0.05:
+        logging.info(
+            "UnlimitedSVG geometry snap: %d groups adjusted, composite %.2f -> %.2f (edge %.3f -> %.3f)",
+            moved, base_score["composite"], new_score["composite"], base_score["edge_sim"], new_score["edge_sim"],
+        )
+        return cand_svg, {
+            "applied": True,
+            "groups_moved": moved,
+            "score_before": base_score["composite"],
+            "score_after": new_score["composite"],
+        }
+    return svg_text, {"applied": False, "groups_moved": 0}
+
+
+def closed_loop_visual_refine(model, target_pil, pass1_svg, temperature=0.35, seed=0,
+                              max_new_tokens=6144, color_strength=0.8, use_lpips=True):
+    """True closed-loop 2-pass visual-feedback refinement: renders `pass1_svg`, feeds BOTH
+    [target_pil, pass1_render] into the multi-image decoder, and splices the generated native
+    vector <g> layers directly before </svg> (zero masks, 100% editable paths). Strictly score-gated."""
+    if not pass1_svg or not is_valid(pass1_svg):
+        return pass1_svg, {"applied": False}
+
+    base_score = score_svg(target_pil, pass1_svg, eval_long_edge=384, use_lpips=use_lpips)
+    w, h = target_pil.size
+    ren_rgb, ok = rasterize_rgb(pass1_svg, w, h)
+    if not ok:
+        return pass1_svg, {"applied": False}
+    pass1_pil = Image.fromarray(ren_rgb, "RGB")
+
+    raw, _ = generate_svg_refinement(
+        model, target_pil, pass1_pil, max_new_tokens=max_new_tokens,
+        temperature=temperature, seed=seed, loop_guard=True,
+    )
+    # Accept either a full <svg>...</svg> wrapper or direct <defs>/<g> fragment
+    frag, _ = extract_svg(raw, repair=True)
+    if frag:
+        head = re.match(r"<svg\b[^>]*>", frag)
+        tail = frag.rfind("</svg>")
+        inner = frag[head.end() : tail] if (head and tail > 0) else ""
+    else:
+        g_start = raw.find("<defs")
+        if g_start < 0:
+            g_start = raw.find("<g")
+        if g_start < 0:
+            return pass1_svg, {"applied": False, "score_before": base_score["composite"], "score_after": base_score["composite"]}
+        wrapped = repair_svg(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">{raw[g_start:]}</svg>')
+        head = re.match(r"<svg\b[^>]*>", wrapped)
+        tail = wrapped.rfind("</svg>")
+        inner = wrapped[head.end() : tail] if (head and tail > 0) else ""
+
+    if not inner.strip():
+        return pass1_svg, {"applied": False, "score_before": base_score["composite"], "score_after": base_score["composite"]}
+
+    ns_inner = _namespace_svg_ids(inner, "cl_")
+    end_idx = pass1_svg.rfind("</svg>")
+    if end_idx < 0:
+        return pass1_svg, {"applied": False}
+    merged = repair_svg(pass1_svg[:end_idx] + f'\n<g id="cl_refinement">\n{ns_inner}\n</g>\n' + pass1_svg[end_idx:])
+    if not is_valid(merged):
+        return pass1_svg, {"applied": False, "score_before": base_score["composite"], "score_after": base_score["composite"]}
+
+    if color_strength > 0:
+        merged, _ = optimize_svg_colors(target_pil, merged, strength=color_strength, use_lpips=use_lpips)
+    new_score = score_svg(target_pil, merged, eval_long_edge=384, use_lpips=use_lpips)
+    if new_score["composite"] > base_score["composite"] + 0.15:
+        logging.info(
+            "UnlimitedSVG closed-loop refine: composite %.2f -> %.2f (worstP %.1f -> %.1f)",
+            base_score["composite"], new_score["composite"], base_score["worst_patch_de"], new_score["worst_patch_de"],
+        )
+        return merged, {
+            "applied": True,
+            "score_before": base_score["composite"],
+            "score_after": new_score["composite"],
+        }
+    return pass1_svg, {
+        "applied": False,
+        "score_before": base_score["composite"],
+        "score_after": base_score["composite"],
+        "candidate_score": new_score["composite"],
+    }
+
+

@@ -70,7 +70,8 @@ _LEAF_SVG_TAGS = {"path", "rect", "circle", "ellipse", "line", "polyline", "poly
 
 def _balance_xml_tags(svg):
     """Repairs malformed closers (e.g. '</defs>>', unclosed '<g>' before '</svg>', stray closers,
-    or leaf elements like <use ...> missing their trailing '/') using a deterministic tag stack."""
+    unclosed attribute quotes before '<') using a deterministic tag stack."""
+    svg = re.sub(r'="([^"<>]*)(?=<)', r'="\1"/>', svg)
     svg = re.sub(r"(</[A-Za-z][\w:.-]*\s*>)+>", lambda m: m.group(0)[:-1], svg)
     svg = re.sub(r"/>\s*>", "/>", svg)
 

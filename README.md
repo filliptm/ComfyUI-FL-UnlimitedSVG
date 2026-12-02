@@ -32,8 +32,9 @@ This pack is a native port. The encoder and language model are reimplemented on 
 
 | Node | Description |
 |------|-------------|
-| **FL UnlimitedSVG Model Loader** | Downloads (if needed) and loads Unlimited-SVG |
-| **FL UnlimitedSVG Vectorize** | Image to SVG with a live preview panel; outputs `SVG`, a rasterized preview `IMAGE` and the SVG text |
+| **FL UnlimitedSVG Model Loader** | Downloads (if needed) and loads Unlimited-SVG (plus optional LoRA adapters from `models/unlimited_svg/loras/`) |
+| **FL UnlimitedSVG Vectorize** | Image to SVG with live preview, loop guard, live `<defs>` constraint, Best-of-N reranking, color/geometry polish, optional aspect tiling & region completion |
+| **FL UnlimitedSVG Refine** | Standalone post-refinement node: XML/defs auto-repair, alpha-safe color & gradient stop polish, foreground group geometry snapping, closed-loop 2-pass refinement, and detail completion |
 | **FL UnlimitedSVG Rasterize** | Renders `SVG` to an `IMAGE` at any size |
 | **FL UnlimitedSVG Save SVG** | Writes plain `.svg` files to the output folder and previews them on the node |
 
@@ -79,8 +80,10 @@ Disable `download_if_missing` to require files you placed there yourself. The fo
 - `lora` / `lora_strength` (loader, optional): load a LoRA `.safetensors` adapter from `ComfyUI/models/unlimited_svg/loras/`. Merged into the weights at load time for zero runtime overhead.
 - `candidates` (optional, default 1): Best-of-N visual reranking. Shares image encoding and prompt prefill KV cache across N rollouts and automatically selects the highest visual + completeness match (LPIPS/SSIM/edge/Lab + worst-patch completeness).
 - `loop_guard` (optional, default on): detects repeating path/coordinate loops mid-generation and rolls back the KV cache with a localized recovery burst so drawings finish cleanly instead of looping to the token limit.
-- `color_refine` (optional, default 0; 0.85 recommended): fast 24-bit ID-map color and gradient stop polish, strictly score-gated to never reduce visual fidelity.
+- `color_refine` (optional, default 0; 0.85 recommended): fast 24-bit ID-map color and gradient stop polish (preserves alpha-fade glows/shadows), strictly score-gated to never reduce visual fidelity.
+- `geometry_snap` (optional, default 0; 0.6 recommended): coarse-to-fine translation & scale snapping on drifted foreground `<g>` groups, strictly score-gated.
 - `detail_patches` (optional, default 0; 1-2 for complex scenes): error-guided region completion that re-vectorizes missed/high-error areas at full resolution and blends them via a Gaussian-feathered SVG mask, strictly score-gated.
+- `aspect_tiling` (optional, default off): enables DeepSeek-OCR aspect-matched local vision tiles (`2x1`/`1x2`/`2x2` + global view) for use with tiling-aligned LoRAs.
 
 ## Performance
 
@@ -103,6 +106,7 @@ The port was checked against the upstream `infer_hf.py` pipeline on the same inp
 
 ## Changelog
 
+- **v1.3.0**: standalone **FL UnlimitedSVG Refine** node, live `<defs>`-constrained KV-cache rollback decoding, alpha-fade glow/sparkle gradient protection, coarse-to-fine foreground group geometry snapping (`geometry_snap`), DeepSeek-OCR aspect-aware local vision tiling (`aspect_tiling`), and multi-image closed-loop 2-pass visual-feedback refinement (`closed_loop_pass`).
 - **v1.2.0**: quality & completeness upgrade: live repetition loop-guard with KV-cache rollback, XML/tag balancer and missing `<defs>` reference auto-repair, shared-prefill Best-of-N visual reranking (`candidates`), fast 24-bit ID-map color/gradient stop polish (`color_refine`), Gaussian-feathered error-guided region completion (`detail_patches`), and zero-overhead load-time LoRA merging (`models/unlimited_svg/loras/`).
 - **v1.1.0**: fast decode path with optional Triton kernels: 2.4x faster on short SVGs (logo 361 -> 875 tok/s warm) and 2.2x on long ones (16K-token house 322 -> 691 tok/s), same VRAM. Works under ComfyUI's default cudaMallocAsync allocator. Falls back to the v1.0.0 PyTorch path when Triton is missing (or with `FL_USVG_DISABLE_TRITON=1`).
 - **v1.0.0**: first release: native ComfyUI port of Unlimited-SVG with CUDA-graph decoding, live SVG preview on the node, Rasterize and Save SVG nodes.

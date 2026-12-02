@@ -1,7 +1,7 @@
 [project]
 name = "ComfyUI-FL-UnlimitedSVG"
 description = "Baidu Unlimited-SVG image-to-SVG vectorization for ComfyUI: native port with CUDA-graph decoding (~6x faster than the reference), SVG output, rasterize and save nodes, automatic model download"
-version = "1.2.0"
+version = "1.3.0"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
 dependencies = [

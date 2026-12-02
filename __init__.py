@@ -10,7 +10,13 @@ folder_paths.add_model_folder_path(
     is_default=True,
 )
 
-from .nodes import FLUnlimitedSVGModelLoader, FLUnlimitedSVGRasterize, FLUnlimitedSVGSave, FLUnlimitedSVGVectorize
+from .nodes import (
+    FLUnlimitedSVGModelLoader,
+    FLUnlimitedSVGRasterize,
+    FLUnlimitedSVGRefine,
+    FLUnlimitedSVGSave,
+    FLUnlimitedSVGVectorize,
+)
 
 
 class FLUnlimitedSVGExtension(ComfyExtension):
@@ -18,6 +24,7 @@ class FLUnlimitedSVGExtension(ComfyExtension):
         return [
             FLUnlimitedSVGModelLoader,
             FLUnlimitedSVGVectorize,
+            FLUnlimitedSVGRefine,
             FLUnlimitedSVGRasterize,
             FLUnlimitedSVGSave,
         ]

@@ -290,3 +290,40 @@ def encode_image(model, pixels):
     features = features.view(side, side, dim)
     features = torch.cat([features, model.image_newline[None, None, :].expand(side, 1, dim)], dim=1).view(-1, dim)
     return torch.cat([features, model.view_seperator[None, :]], dim=0)
+
+
+def encode_image_tiled(model, global_pixels, local_patches, crop_ratio):
+    """DeepSeek-OCR native dynamic tiling: encodes (N, 3, T, T) local crops + (1, 3, 2048, 2048) global view.
+    crop_ratio = (w_crops, h_crops). Returns (local_tokens + global_tokens + 1, 1280) matching upstream
+    modeling_unlimitedsvg.py exactly."""
+    w_crops, h_crops = crop_ratio
+    sam_g = model.sam_model(global_pixels)
+    clip_g = model.vision_model(sam_g)
+    g_feat = model.projector(torch.cat((clip_g[:, 1:], sam_g.flatten(2).permute(0, 2, 1)), dim=-1))
+    _, hw_g, dim = g_feat.shape
+    side_g = int(hw_g ** 0.5)
+    g_feat = g_feat.view(side_g, side_g, dim)
+    g_feat = torch.cat([g_feat, model.image_newline[None, None, :].expand(side_g, 1, dim)], dim=1).view(-1, dim)
+
+    if local_patches is None or (w_crops == 1 and h_crops == 1):
+        return torch.cat([g_feat, model.view_seperator[None, :]], dim=0)
+
+    # Process local tiles (one by one or batched) to bound peak SAM global-attention VRAM
+    l_chunks = []
+    for i in range(local_patches.shape[0]):
+        p = local_patches[i : i + 1]
+        sam_l = model.sam_model(p)
+        clip_l = model.vision_model(sam_l)
+        l_chunks.append(model.projector(torch.cat((clip_l[:, 1:], sam_l.flatten(2).permute(0, 2, 1)), dim=-1)))
+    l_feat = torch.cat(l_chunks, dim=0)
+    _, hw_l, dim_l = l_feat.shape
+    side_l = int(hw_l ** 0.5)
+    l_feat = (
+        l_feat.view(h_crops, w_crops, side_l, side_l, dim_l)
+        .permute(0, 2, 1, 3, 4)
+        .reshape(h_crops * side_l, w_crops * side_l, dim_l)
+    )
+    l_feat = torch.cat(
+        [l_feat, model.image_newline[None, None, :].expand(h_crops * side_l, 1, dim_l)], dim=1
+    ).view(-1, dim_l)
+    return torch.cat([l_feat, g_feat, model.view_seperator[None, :]], dim=0)

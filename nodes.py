@@ -10,6 +10,7 @@ from comfy_api.latest import io, ui
 
 from .modules import (
     PRECISIONS,
+    closed_loop_visual_refine,
     complete_missing_regions,
     crop_to_frame,
     ensure_model_files,
@@ -20,6 +21,7 @@ from .modules import (
     list_loras,
     load_unlimited_svg,
     optimize_svg_colors,
+    optimize_svg_geometry,
     padding_box,
     rasterize,
     resolve_lora_path,
@@ -163,8 +165,12 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
                                  tooltip="Detects repeating path/coordinate loops mid-generation and rolls back the KV cache to recover cleanly."),
                 io.Float.Input("color_refine", default=0.0, min=0.0, max=1.0, step=0.05, optional=True,
                                tooltip="Post-generation color & gradient stop polish (0 = off, 0.85 recommended). Strictly gated to never reduce visual score."),
+                io.Float.Input("geometry_snap", default=0.0, min=0.0, max=1.0, step=0.05, optional=True,
+                               tooltip="Coarse-to-fine group translation & scale snapping onto target edges (0 = off, 0.6 recommended). Strictly score-gated."),
                 io.Int.Input("detail_patches", default=0, min=0, max=4, optional=True,
                              tooltip="Error-guided region completion passes (0 = off, 1-2 recommended for complex photos). Re-vectorizes missed/high-error regions at full resolution."),
+                io.Boolean.Input("aspect_tiling", default=False, optional=True,
+                                 tooltip="Enable DeepSeek-OCR aspect-matched local vision tiles (2x1/1x2/2x2 + global view). Recommended with a tiling-aligned LoRA."),
             ],
             outputs=[
                 io.SVG.Output("svg"),
@@ -177,7 +183,7 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
     @classmethod
     def execute(cls, model, images, seed, temperature, max_new_tokens, crop_to_image, top_p=1.0, top_k=0,
                 repetition_penalty=1.0, preview_size=1024, mask=None, candidates=1, loop_guard=True,
-                color_refine=0.0, detail_patches=0):
+                color_refine=0.0, geometry_snap=0.0, detail_patches=0, aspect_tiling=False):
         texts, previews = [], []
         node_id = cls.hidden.unique_id if cls.hidden is not None else None
         batch = images.shape[0]
@@ -203,7 +209,7 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
                 cands = generate_svg_candidates(
                     model, pil, n_candidates=candidates, max_new_tokens=max_new_tokens, temperature=temperature,
                     top_p=top_p, top_k=top_k, repetition_penalty=repetition_penalty, seed=seed + i,
-                    loop_guard=loop_guard, timings=timings,
+                    loop_guard=loop_guard, crop_mode=aspect_tiling, timings=timings,
                     progress=lambda step, total: pbar.update_absolute(done + step), stream=stream,
                 )
                 best_svg, best_raw, best_complete, best_score = "", "", False, -1e9
@@ -225,7 +231,8 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
             else:
                 raw, _ = generate_svg_text(
                     model, pil, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k,
-                    repetition_penalty=repetition_penalty, seed=seed + i, loop_guard=loop_guard, timings=timings,
+                    repetition_penalty=repetition_penalty, seed=seed + i, loop_guard=loop_guard,
+                    crop_mode=aspect_tiling, timings=timings,
                     progress=lambda step, total: pbar.update_absolute(done + step), stream=stream,
                 )
                 svg, complete = extract_svg(raw, repair=True)
@@ -236,6 +243,8 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
                 logging.warning("UnlimitedSVG: generation stopped before </svg> (%d tokens); returning a closed-off partial SVG.", timings["tokens"])
             if svg and color_refine > 0.0:
                 svg, _ = optimize_svg_colors(pil, svg, strength=color_refine)
+            if svg and geometry_snap > 0.0:
+                svg, _ = optimize_svg_geometry(pil, svg, strength=geometry_snap)
             if svg and detail_patches > 0:
                 svg, _ = complete_missing_regions(
                     model, pil, svg, max_patches=detail_patches,
@@ -263,6 +272,80 @@ class FLUnlimitedSVGVectorize(io.ComfyNode):
             target = previews[0].shape[:2]
             previews = [comfy.utils.common_upscale(p.movedim(-1, 0)[None], target[1], target[0], "lanczos", "disabled")[0].movedim(0, -1) for p in previews]
         return io.NodeOutput(_to_svg(texts), torch.stack(previews), "\n\n".join(texts), ui={"fl_unlimited_svg": [last]})
+
+
+class FLUnlimitedSVGRefine(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FLUnlimitedSVGRefine",
+            display_name="FL UnlimitedSVG Refine",
+            category=CATEGORY,
+            description="Polish an existing SVG against its target image without re-generating: XML/defs auto-repair, color & gradient stop snapping, group geometry alignment, and optional feathered region completion.",
+            search_aliases=["refine svg", "polish svg", "fix svg", "svg color", "unlimited svg"],
+            inputs=[
+                io.SVG.Input("svg"),
+                io.Image.Input("target_image"),
+                io.Float.Input("color_refine", default=0.85, min=0.0, max=1.0, step=0.05,
+                               tooltip="24-bit ID-map color & gradient stop polish (0 = off, 0.85 recommended). Strictly score-gated."),
+                io.Float.Input("geometry_snap", default=0.6, min=0.0, max=1.0, step=0.05,
+                               tooltip="Coarse-to-fine translation & scale snapping on drifted foreground groups (0 = off). Strictly score-gated."),
+                io.Int.Input("detail_patches", default=0, min=0, max=4,
+                             tooltip="Error-guided high-resolution crop completion passes (requires connecting `model`)."),
+                io.Boolean.Input("closed_loop_pass", default=False, optional=True,
+                                 tooltip="True 2-pass visual-feedback refinement: feeds [target, rendered SVG] into the model to draw missing native vector layers (best with closed-loop refinement LoRA)."),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF, optional=True),
+                io.Int.Input("preview_size", default=1024, min=128, max=8192, step=64, optional=True),
+                io.Mask.Input("mask", optional=True),
+                UnlimitedSVGModelIO.Input("model", optional=True,
+                                          tooltip="Required when closed_loop_pass is enabled or detail_patches > 0."),
+            ],
+            outputs=[
+                io.SVG.Output("svg"),
+                io.Image.Output("preview"),
+                io.String.Output("svg_text", is_output_list=False),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, svg, target_image, color_refine, geometry_snap, detail_patches, closed_loop_pass=False,
+                seed=0, preview_size=1024, mask=None, model=None):
+        from .modules import repair_svg
+
+        raw_svgs = _svg_texts(svg)
+        out_texts, previews = [], []
+        for i, text in enumerate(raw_svgs):
+            img_idx = min(i, target_image.shape[0] - 1)
+            m = mask[min(i, mask.shape[0] - 1)] if mask is not None else None
+            pil = to_pil(target_image[img_idx], m)
+            cur = repair_svg(text)
+            if cur and closed_loop_pass:
+                if model is None:
+                    logging.warning("UnlimitedSVG Refine: closed_loop_pass skipped because `model` is not connected.")
+                else:
+                    cur, _ = closed_loop_visual_refine(
+                        model, pil, cur, seed=seed + i, color_strength=max(color_refine, 0.75),
+                    )
+            if cur and color_refine > 0.0:
+                cur, _ = optimize_svg_colors(pil, cur, strength=color_refine)
+            if cur and geometry_snap > 0.0:
+                cur, _ = optimize_svg_geometry(pil, cur, strength=geometry_snap)
+            if cur and detail_patches > 0:
+                if model is None:
+                    logging.warning("UnlimitedSVG Refine: detail_patches=%d skipped because `model` is not connected.", detail_patches)
+                else:
+                    cur, _ = complete_missing_regions(
+                        model, pil, cur, max_patches=detail_patches, temperature=0.5,
+                        seed=seed + i, color_strength=max(color_refine, 0.75),
+                    )
+            out_texts.append(cur)
+            w, h = svg_size(cur) if cur else pil.size
+            scale = preview_size / max(w, h)
+            previews.append(rasterize(cur, max(1, round(w * scale)), max(1, round(h * scale))) if cur else torch.ones(round(h * scale), round(w * scale), 3))
+        if any(p.shape != previews[0].shape for p in previews):
+            target = previews[0].shape[:2]
+            previews = [comfy.utils.common_upscale(p.movedim(-1, 0)[None], target[1], target[0], "lanczos", "disabled")[0].movedim(0, -1) for p in previews]
+        return io.NodeOutput(_to_svg(out_texts), torch.stack(previews), "\n\n".join(out_texts))
 
 
 class FLUnlimitedSVGRasterize(io.ComfyNode):

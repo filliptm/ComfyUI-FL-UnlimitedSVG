@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from contextlib import nullcontext
 
@@ -18,7 +19,7 @@ import comfy.utils
 
 from . import decoder as D
 from . import kernels
-from .encoder import ClipEncoder, Projector, SamEncoder, encode_image
+from .encoder import ClipEncoder, Projector, SamEncoder, encode_image, encode_image_tiled
 
 ops = comfy.ops.disable_weight_init
 
@@ -163,11 +164,56 @@ def padding_box(width, height):
     return round((IMAGE_SIZE - w) * 0.5), round((IMAGE_SIZE - h) * 0.5), w, h
 
 
-def build_prompt(tokenizer):
+def choose_tile_grid(width, height):
+    """Selects aspect-matched local tiling grid (w_crops, h_crops) to eliminate gray-bar waste on
+    non-square images (2x1 for wide, 1x2 for tall, 2x2 for large near-square)."""
+    ratio = width / max(height, 1)
+    if ratio >= 1.35:
+        return (2, 1)
+    if ratio <= 1.0 / 1.35:
+        return (1, 2)
+    return (2, 2)
+
+
+def prepare_local_tiles(pil, crop_ratio, tile_size=1024, dtype=torch.bfloat16):
+    """Splits `pil` cleanly into (w_crops * h_crops, 3, tile_size, tile_size) normalized tensors with zero padding bars."""
+    w_crops, h_crops = crop_ratio
+    if w_crops == 1 and h_crops == 1:
+        return None
+    resized = pil.resize((w_crops * tile_size, h_crops * tile_size), Image.Resampling.BICUBIC)
+    tiles = []
+    for r in range(h_crops):
+        for c in range(w_crops):
+            crop = resized.crop((c * tile_size, r * tile_size, (c + 1) * tile_size, (r + 1) * tile_size))
+            x = torch.from_numpy(np.asarray(crop, dtype=np.float32) / 255.0).permute(2, 0, 1)
+            tiles.append(((x - 0.5) / 0.5).to(dtype))
+    return torch.stack(tiles, dim=0)
+
+
+def build_prompt(tokenizer, crop_ratio=(1, 1), tile_size=1024):
     before, after = PROMPT.split("<image>")
-    q = IMAGE_SIZE // PATCH // DOWNSAMPLE
-    image = ([IMAGE_TOKEN] * q + [IMAGE_TOKEN]) * q + [IMAGE_TOKEN]
+    q_g = IMAGE_SIZE // PATCH // DOWNSAMPLE
+    image = ([IMAGE_TOKEN] * q_g + [IMAGE_TOKEN]) * q_g + [IMAGE_TOKEN]
+    w_crops, h_crops = crop_ratio
+    if w_crops > 1 or h_crops > 1:
+        q_l = tile_size // PATCH // DOWNSAMPLE
+        local = ([IMAGE_TOKEN] * (q_l * w_crops) + [IMAGE_TOKEN]) * (q_l * h_crops)
+        image = local + image
     ids = [BOS] + tokenizer.encode(before, add_special_tokens=False).ids + image + tokenizer.encode(after, add_special_tokens=False).ids
+    return ids
+
+
+def build_multi_image_prompt(tokenizer, prompt_template="<image>\n<image>\nRefine SVG:"):
+    """Builds token IDs for a multi-image prompt (e.g. target image + rendered Pass-1 SVG for closed-loop refinement)."""
+    parts = prompt_template.split("<image>")
+    q_g = IMAGE_SIZE // PATCH // DOWNSAMPLE
+    one_img = ([IMAGE_TOKEN] * q_g + [IMAGE_TOKEN]) * q_g + [IMAGE_TOKEN]
+    ids = [BOS]
+    for i, part in enumerate(parts):
+        if part:
+            ids.extend(tokenizer.encode(part, add_special_tokens=False).ids)
+        if i + 1 < len(parts):
+            ids.extend(one_img)
     return ids
 
 
@@ -341,6 +387,60 @@ class _Sampler:
         return token
 
 
+_DEF_ID_EXTRACT_RE = re.compile(r'\bid="([^"]+)"')
+_LIVE_REF_RE = re.compile(r'(url\(#|href="#)([^)"\'\s]+)([)"\'])')
+
+
+def _find_invalid_ref_rollback(tokenizer, host_tokens, defined_ids, checked_chars):
+    """Scans newly decoded SVG text after </defs> for an undefined url(#id) or href="#id" reference.
+    If found, returns (rollback_token_index, prefix_str, closing_char, new_checked_chars) so the decoder
+    can roll back the KV cache right after `url(#` / `href="#` and pick the highest-probability valid ID."""
+    if not defined_ids:
+        return None, checked_chars
+    text = tokenizer.decode(host_tokens, skip_special_tokens=False)
+    defs_end = text.find("</defs>")
+    if defs_end < 0:
+        return None, checked_chars
+    scan_start = max(defs_end + 7, checked_chars)
+    tail = text[scan_start:]
+    for m in _LIVE_REF_RE.finditer(tail):
+        prefix, ref_id, closer = m.group(1), m.group(2), m.group(3)
+        if ref_id not in defined_ids:
+            abs_char = scan_start + m.start() + len(prefix)
+            # Find the exact token boundary ending right at or just before abs_char
+            prefix_text = text[:abs_char]
+            prefix_toks = tokenizer.encode(prefix_text, add_special_tokens=False).ids
+            # Match prefix_toks against host_tokens (stay within safe rollback window <= 256 tokens)
+            rb_step = len(prefix_toks)
+            if 1 <= rb_step < len(host_tokens) and len(host_tokens) - rb_step <= 256:
+                return (rb_step, prefix, closer, ref_id), abs_char
+    return None, max(scan_start, len(text) - 24)
+
+
+def _select_best_valid_id(model, st, out, n_prompt, rb_step, valid_ids, closer, fast_attn, tokenizer):
+    """Scores every valid <defs> id using the model's live logits from rb_step (evaluating first token log-prob
+    then greedily rolling through the winning ID's exact tokens) so the KV cache stays 100% consistent."""
+    # Evaluate logits at rb_step (predicting the first token of the ID)
+    pos = n_prompt + rb_step - 1
+    st.token.copy_(out[rb_step - 1].view(1, 1))
+    st.pos.fill_(pos)
+    kv_len = st.max_len if fast_attn else min(st.max_len, -(-(pos + 1) // BUCKET) * BUCKET)
+    _decode_step(model, st, kv_len)
+    logp0 = F.log_softmax(st.logits[0], dim=-1)
+
+    best_id, best_score, best_toks = None, -1e9, None
+    for cid in valid_ids:
+        toks = tokenizer.encode(cid + closer, add_special_tokens=False).ids
+        if not toks:
+            continue
+        sc = float(logp0[toks[0]].item())
+        if sc > best_score:
+            best_score = sc
+            best_id = cid
+            best_toks = toks
+    return best_id, best_toks
+
+
 def _detect_token_loop(tokens, min_period=10, max_period=160, min_repeats=3):
     """Detects degenerate repeating token spans at the tail of `tokens` (e.g. repeated <path> or
     runaway coordinate loops). Returns (period, rollback_len) or None."""
@@ -377,15 +477,20 @@ def _detect_token_loop(tokens, min_period=10, max_period=160, min_repeats=3):
     return None
 
 
-def _prefill_image(model, pil, max_new_tokens):
-    """Encodes `pil`, allocates/resets static buffers, runs prefill, and returns (st, n_prompt, first_logits, t_encode, t_prefill)."""
+def _prefill_image(model, pil, max_new_tokens, crop_mode=False, tile_size=1024):
+    """Encodes `pil` (optionally with aspect-aware local tiling), allocates/resets static buffers, runs prefill,
+    and returns (st, prompt_ids, n_prompt, max_new_tokens, first_logits, t_encode, t_prefill)."""
     comfy.model_management.load_models_gpu([model.patcher], force_full_load=True)
     net = model.patcher.model
     device = model.patcher.load_device
     dtype = model.dtype
-    if model.prompt_ids is None:
-        model.prompt_ids = build_prompt(model.tokenizer)
-    prompt = model.prompt_ids
+    crop_ratio = choose_tile_grid(*pil.size) if crop_mode else (1, 1)
+    if crop_ratio == (1, 1):
+        if model.prompt_ids is None:
+            model.prompt_ids = build_prompt(model.tokenizer)
+        prompt = model.prompt_ids
+    else:
+        prompt = build_prompt(model.tokenizer, crop_ratio=crop_ratio, tile_size=tile_size)
     n_prompt = len(prompt)
     max_new_tokens = max(1, min(max_new_tokens, D.MAX_POSITIONS - n_prompt))
     max_len = min(D.MAX_POSITIONS, -(-(n_prompt + max_new_tokens) // BUCKET) * BUCKET)
@@ -394,9 +499,15 @@ def _prefill_image(model, pil, max_new_tokens):
     sync()
     t0 = time.perf_counter()
     pixels = prepare_pixels(pil, dtype=dtype).to(device)
+    local_tiles = prepare_local_tiles(pil, crop_ratio, tile_size=tile_size, dtype=dtype)
+    if local_tiles is not None:
+        local_tiles = local_tiles.to(device)
     autocast = torch.autocast("cuda", dtype=dtype) if device.type == "cuda" else nullcontext()
     with autocast:
-        features = encode_image(net.model, pixels).to(dtype)
+        if local_tiles is not None:
+            features = encode_image_tiled(net.model, pixels, local_tiles, crop_ratio).to(dtype)
+        else:
+            features = encode_image(net.model, pixels).to(dtype)
     ids = torch.tensor(prompt, device=device)
     embeds = net.model.embed_tokens(ids).clone()
     embeds[ids == IMAGE_TOKEN] = features
@@ -421,14 +532,62 @@ def _prefill_image(model, pil, max_new_tokens):
         logits = _forward_prefill_sdpa(net, embeds[None], cos, sin, st.caches, positions, n_prompt)
     sync()
     t2 = time.perf_counter()
-    return st, n_prompt, max_new_tokens, logits, t1 - t0, t2 - t1
+    return st, prompt, n_prompt, max_new_tokens, logits, t1 - t0, t2 - t1
 
 
-def _decode_from_prefill(model, st, n_prompt, max_new_tokens, first_logits, temperature=0.0, top_p=1.0, top_k=0,
-                         repetition_penalty=1.0, seed=0, loop_guard=True, progress=None, stream=None, stream_interval=0.3):
+def _prefill_multi_images(model, pils, prompt_template, max_new_tokens):
+    """Encodes multiple images (e.g. [target_pil, pass1_render_pil]) into a single prompt for closed-loop refinement."""
+    comfy.model_management.load_models_gpu([model.patcher], force_full_load=True)
+    net = model.patcher.model
+    device = model.patcher.load_device
+    dtype = model.dtype
+    prompt = build_multi_image_prompt(model.tokenizer, prompt_template)
+    n_prompt = len(prompt)
+    max_new_tokens = max(1, min(max_new_tokens, D.MAX_POSITIONS - n_prompt))
+    max_len = min(D.MAX_POSITIONS, -(-(n_prompt + max_new_tokens) // BUCKET) * BUCKET)
+
+    sync = (lambda: torch.cuda.synchronize(device)) if device.type == "cuda" else (lambda: None)
+    sync()
+    t0 = time.perf_counter()
+    autocast = torch.autocast("cuda", dtype=dtype) if device.type == "cuda" else nullcontext()
+    feats = []
+    with autocast:
+        for pil in pils:
+            pixels = prepare_pixels(pil, dtype=dtype).to(device)
+            feats.append(encode_image(net.model, pixels).to(dtype))
+    all_feats = torch.cat(feats, dim=0)
+    ids = torch.tensor(prompt, device=device)
+    embeds = net.model.embed_tokens(ids).clone()
+    embeds[ids == IMAGE_TOKEN] = all_feats
+    sync()
+    t1 = time.perf_counter()
+
+    st = model._static
+    if st is None or st.max_len < max_len or st.token.device != device:
+        model._graphs.clear()
+        model._static = None
+        st = model._static = _Static(max_len, device, dtype)
+        model._graph_pool = torch.cuda.graph_pool_handle() if device.type == "cuda" else None
+    for k, v in st.caches:
+        k.zero_()
+        v.zero_()
+    positions = torch.arange(n_prompt, device=device)
+    cos, sin = st.cos_all[:n_prompt], st.sin_all[:n_prompt]
+    if model.exact:
+        causal = torch.full((n_prompt, n_prompt), torch.finfo(dtype).min, device=device, dtype=dtype).triu_(1)
+        logits = _forward(net, embeds[None], cos, sin, st.caches, positions, n_prompt, causal, True)
+    else:
+        logits = _forward_prefill_sdpa(net, embeds[None], cos, sin, st.caches, positions, n_prompt)
+    sync()
+    t2 = time.perf_counter()
+    return st, prompt, n_prompt, max_new_tokens, logits, t1 - t0, t2 - t1
+
+
+def _decode_from_prefill(model, st, prompt, n_prompt, max_new_tokens, first_logits, temperature=0.0, top_p=1.0, top_k=0,
+                         repetition_penalty=1.0, seed=0, loop_guard=True, defs_guard=True,
+                         progress=None, stream=None, stream_interval=0.3):
     """Decodes one SVG rollout from an already-populated prompt KV cache. Returns (raw_text, tokens, decode_seconds, hit_eos, loop_breaks)."""
     device = model.patcher.load_device
-    prompt = model.prompt_ids
     sync = (lambda: torch.cuda.synchronize(device)) if device.type == "cuda" else (lambda: None)
     t2 = time.perf_counter()
 
@@ -448,6 +607,12 @@ def _decode_from_prefill(model, st, n_prompt, max_new_tokens, first_logits, temp
     loop_breaks = 0
     max_loop_breaks = 6
     last_loop_check = 0
+    # Live <defs>-constrained decoding state (zero overhead until </defs> is closed)
+    defined_ids = None
+    defs_checked_chars = 0
+    defs_fixes = 0
+    max_defs_fixes = 12
+    last_defs_check = 0
 
     if multi:
         st.temp.fill_(max(temperature, 1e-6))
@@ -523,6 +688,48 @@ def _decode_from_prefill(model, st, n_prompt, max_new_tokens, first_logits, temp
                     step = rs + 1
                 last_loop_check = step + 64  # give recovery room before re-checking
 
+        # Live <defs>-constrained decoding: parse defined IDs once </defs> closes, then catch & reroute
+        # any hallucinated url(#...) / href="#..." reference in-context using the model's own logits!
+        if defs_guard and not done and defs_fixes < max_defs_fixes and step - last_defs_check >= 64:
+            last_defs_check = step
+            if defined_ids is None:
+                cur_txt = model.tokenizer.decode(host_tokens, skip_special_tokens=False)
+                d_end = cur_txt.find("</defs>")
+                if d_end >= 0:
+                    d_start = cur_txt.find("<defs")
+                    defs_block = cur_txt[max(0, d_start) : d_end]
+                    defined_ids = list(dict.fromkeys(_DEF_ID_EXTRACT_RE.findall(defs_block)))
+                    defs_checked_chars = d_end + 7
+            if defined_ids:
+                rb, defs_checked_chars = _find_invalid_ref_rollback(
+                    model.tokenizer, host_tokens, set(defined_ids), defs_checked_chars
+                )
+                if rb is not None:
+                    rb_step, prefix, closer, bad_id = rb
+                    best_id, best_toks = _select_best_valid_id(
+                        model, st, out, n_prompt, rb_step, defined_ids, closer, fast_attn, model.tokenizer
+                    )
+                    if best_id and best_toks and rb_step + len(best_toks) < max_new_tokens:
+                        defs_fixes += 1
+                        logging.info(
+                            "UnlimitedSVG live <defs> constraint: replaced undefined %s%s%s -> %s%s%s at step %d",
+                            prefix, bad_id, closer, prefix, best_id, closer, rb_step,
+                        )
+                        host_tokens = host_tokens[:rb_step]
+                        # Force-feed the chosen valid ID tokens through the decoder to keep KV cache exact
+                        for ti, tid in enumerate(best_toks):
+                            rs = rb_step + ti
+                            out[rs] = tid
+                            host_tokens.append(tid)
+                            if ti + 1 < len(best_toks):
+                                pos = n_prompt + rs
+                                st.token.copy_(out[rs].view(1, 1))
+                                st.pos.fill_(pos)
+                                kv_len = st.max_len if fast_attn else min(st.max_len, -(-(pos + 1) // BUCKET) * BUCKET)
+                                _decode_step(model, st, kv_len)
+                        step = rb_step + len(best_toks)
+                        defs_checked_chars += len(best_id) + len(closer)
+
         if progress is not None:
             progress(step, max_new_tokens)
         now = time.perf_counter()
@@ -549,14 +756,18 @@ def generate_svg_text(model, pil, max_new_tokens=30000, **kw):
 
 
 def _generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=1.0, top_k=0, repetition_penalty=1.0,
-                       seed=0, loop_guard=True, progress=None, timings=None, stream=None, stream_interval=0.3):
+                       seed=0, loop_guard=True, defs_guard=True, crop_mode=False, progress=None, timings=None,
+                       stream=None, stream_interval=0.3):
     """Runs one image through Unlimited-SVG. Returns (raw decoded text with EOS stripped, token ids)."""
     with torch.inference_mode():
-        st, n_prompt, max_new_tokens, first_logits, t_enc, t_pre = _prefill_image(model, pil, max_new_tokens)
+        st, prompt, n_prompt, max_new_tokens, first_logits, t_enc, t_pre = _prefill_image(
+            model, pil, max_new_tokens, crop_mode=crop_mode
+        )
         text, tokens, t_dec, hit_eos, loop_breaks = _decode_from_prefill(
-            model, st, n_prompt, max_new_tokens, first_logits,
+            model, st, prompt, n_prompt, max_new_tokens, first_logits,
             temperature=temperature, top_p=top_p, top_k=top_k, repetition_penalty=repetition_penalty,
-            seed=seed, loop_guard=loop_guard, progress=progress, stream=stream, stream_interval=stream_interval,
+            seed=seed, loop_guard=loop_guard, defs_guard=defs_guard,
+            progress=progress, stream=stream, stream_interval=stream_interval,
         )
     if timings is not None:
         timings.update(
@@ -567,15 +778,17 @@ def _generate_svg_text(model, pil, max_new_tokens=30000, temperature=0.0, top_p=
 
 
 def generate_svg_candidates(model, pil, n_candidates=4, max_new_tokens=30000, temperature=0.6, top_p=1.0, top_k=0,
-                            repetition_penalty=1.0, seed=0, loop_guard=True, progress=None, timings=None,
-                            stream=None, stream_interval=0.3):
+                            repetition_penalty=1.0, seed=0, loop_guard=True, defs_guard=True, crop_mode=False,
+                            progress=None, timings=None, stream=None, stream_interval=0.3):
     """Generates `n_candidates` SVGs for one image while sharing image encoding and prompt prefill KV cache.
     Returns list of (raw_text, tokens, candidate_meta)."""
     device = model.patcher.load_device
     ctx = torch.cuda.device(device) if getattr(device, "type", None) == "cuda" else nullcontext()
     with ctx, torch.inference_mode():
-        st, n_prompt, max_new_tokens, first_logits, t_enc, t_pre = _prefill_image(model, pil, max_new_tokens)
-        # Snapshot only the prompt KV prefix (n_prompt tokens ~ 65 MB) so every candidate skips encode + prefill
+        st, prompt, n_prompt, max_new_tokens, first_logits, t_enc, t_pre = _prefill_image(
+            model, pil, max_new_tokens, crop_mode=crop_mode
+        )
+        # Snapshot only the prompt KV prefix (n_prompt tokens ~ 65-95 MB) so every candidate skips encode + prefill
         prompt_kv = [(k[:, :, :n_prompt].clone(), v[:, :, :n_prompt].clone()) for k, v in st.caches]
         prompt_logits = first_logits.clone()
 
@@ -597,9 +810,9 @@ def generate_svg_candidates(model, pil, n_candidates=4, max_new_tokens=30000, te
                     progress(ci * max_new_tokens + step, n_candidates * max_new_tokens)
 
             text, tokens, t_dec, hit_eos, loop_breaks = _decode_from_prefill(
-                model, st, n_prompt, max_new_tokens, prompt_logits,
+                model, st, prompt, n_prompt, max_new_tokens, prompt_logits,
                 temperature=cand_temp, top_p=top_p, top_k=top_k, repetition_penalty=repetition_penalty,
-                seed=cand_seed, loop_guard=loop_guard, progress=_cand_prog,
+                seed=cand_seed, loop_guard=loop_guard, defs_guard=defs_guard, progress=_cand_prog,
                 stream=(stream if ci == 0 else None), stream_interval=stream_interval,
             )
             total_tokens += len(tokens)
@@ -616,6 +829,28 @@ def generate_svg_candidates(model, pil, n_candidates=4, max_new_tokens=30000, te
             hit_eos=all(r[2]["hit_eos"] for r in results), loop_breaks=total_loops, candidates=n_candidates,
         )
     return results
+
+
+REFINE_PROMPT = "<image>\n<image>\nAdd missing SVG layers:"
+
+
+def generate_svg_refinement(model, target_pil, pass1_pil, max_new_tokens=8192, temperature=0.35, seed=0,
+                            loop_guard=True, prompt_template=REFINE_PROMPT, timings=None):
+    """Closed-loop 2-pass visual refinement: feeds [target_pil, pass1_rendered_pil] into Unlimited-SVG
+    and generates pure native SVG <g> layers (plus optional <defs>) covering missing/under-detailed parts."""
+    device = model.patcher.load_device
+    ctx = torch.cuda.device(device) if getattr(device, "type", None) == "cuda" else nullcontext()
+    with ctx, torch.inference_mode():
+        st, prompt, n_prompt, max_new_tokens, first_logits, t_enc, t_pre = _prefill_multi_images(
+            model, [target_pil, pass1_pil], prompt_template, max_new_tokens
+        )
+        text, tokens, t_dec, hit_eos, loop_breaks = _decode_from_prefill(
+            model, st, prompt, n_prompt, max_new_tokens, first_logits,
+            temperature=temperature, seed=seed, loop_guard=loop_guard, defs_guard=False,
+        )
+    if timings is not None:
+        timings.update(encode=t_enc, prefill=t_pre, decode=t_dec, tokens=len(tokens), hit_eos=hit_eos, loop_breaks=loop_breaks)
+    return text, tokens
 
 
 def _forward_prefill_sdpa(net, x, cos, sin, caches, positions, n):
